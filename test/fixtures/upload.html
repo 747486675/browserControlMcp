@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>Upload</title>
+<label>Direct File <input type="file" id="direct"></label>
+<input type="file" id="hidden" style="display:none">
+<button id="pick" type="button">Choose Attachment</button>
+<p id="status">none</p>
+<script>
+const status = document.getElementById('status');
+document.getElementById('direct').addEventListener('change', (e) => {
+  const names = [...e.target.files].map((f) => f.name).join(',');
+  status.textContent = 'direct:' + names;
+});
+document.getElementById('hidden').addEventListener('change', (e) => {
+  const names = [...e.target.files].map((f) => f.name).join(',');
+  status.textContent = 'chooser:' + names;
+});
+document.getElementById('pick').addEventListener('click', () => {
+  document.getElementById('hidden').click();
+});
+</script>

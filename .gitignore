@@ -8,3 +8,5 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+build/
+*.mcpb

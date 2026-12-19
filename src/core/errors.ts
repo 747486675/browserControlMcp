@@ -12,6 +12,7 @@ export type ErrorCode =
   | 'NO_TAB'
   | 'EXTENSION_NOT_CONNECTED'
   | 'USER_PAUSED'
+  | 'READONLY_MODE'
   | 'ACTION_DENIED'
   | 'UNKNOWN';
 
@@ -29,6 +30,7 @@ const HINTS: Record<ErrorCode, string> = {
   NO_TAB: '没有可用的标签页。',
   EXTENSION_NOT_CONNECTED: '浏览器插件未连接。请确认 Chrome 已打开、插件已安装启用，然后重试。',
   USER_PAUSED: '用户在浏览器插件里暂停了 AI 控制。请告知用户，等用户点"恢复"后再继续。不要尝试绕过。',
+  READONLY_MODE: '用户在浏览器插件里开启了"只读模式"（仅允许浏览与读取，禁止点击/输入/上传等写操作）。请告知用户，等用户切回正常模式后再继续。',
   ACTION_DENIED: '用户拒绝了这个操作（或确认超时）。不要重试同一操作；请换一种方式，或先询问用户。',
   UNKNOWN: '发生未知错误，可重新 snapshot 后再试。',
 };

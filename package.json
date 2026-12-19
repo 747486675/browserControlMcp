@@ -1,6 +1,6 @@
 {
-  "name": "browser-mcp",
-  "version": "0.2.0",
+  "name": "browsercontrol-mcp",
+  "version": "0.3.0",
   "description": "让 AI 通过 MCP 操作真实 Chrome：独立 profile（CDP）或你日常的 Chrome（插件模式），带危险动作确认",
   "keywords": [
     "mcp",
@@ -16,10 +16,11 @@
   "type": "module",
   "main": "dist/index.js",
   "bin": {
+    "browsercontrol-mcp": "dist/index.js",
     "browser-mcp": "dist/index.js"
   },
   "files": [
-    "dist",
+    "dist/**/*.js",
     "extension",
     "README.md",
     "LICENSE",
@@ -30,7 +31,9 @@
     "prepare": "npm run build",
     "start": "node dist/index.js",
     "smoke": "npm run build && tsx test/smoke.ts",
-    "inspect": "npx @modelcontextprotocol/inspector node dist/index.js"
+    "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
+    "prepublishOnly": "npm run build",
+    "pack:mcpb": "npm run build && node scripts/pack-mcpb.mjs"
   },
   "engines": {
     "node": ">=22"
@@ -50,5 +53,9 @@
     "@types/ws": "8.18.1",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
+  },
+  "homepage": "https://github.com/747486675/browserControlMcp#readme",
+  "bugs": {
+    "url": "https://github.com/747486675/browserControlMcp/issues"
   }
 }

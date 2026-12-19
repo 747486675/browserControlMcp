@@ -70,7 +70,11 @@ export const config = {
   /** 返回给 AI 的快照最大字符数 */
   snapshotMaxChars: num('BROWSER_MCP_SNAPSHOT_MAX', 40_000),
 
-  logDir: env.BROWSER_MCP_LOG_DIR || join(projectRoot, 'logs'),
+  /** 日志目录：默认放在用户目录下，这样通过 npx / 扩展安装时也能找到 */
+  logDir: env.BROWSER_MCP_LOG_DIR || join(homedir(), '.browser-mcp', 'logs'),
+
+  /** 安装包根目录（dist 的上一级），用于定位随包附带的 Chrome 插件 */
+  packageRoot: projectRoot,
 
   // ---------------- 插件模式 ----------------
   /** cdp：独立 profile 的 Chrome；extension：通过插件操作你日常的 Chrome */

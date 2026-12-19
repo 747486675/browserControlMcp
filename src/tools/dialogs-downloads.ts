@@ -10,6 +10,7 @@ export const handleDialog = defineTool({
     accept: z.boolean(),
     promptText: z.string().optional(),
   },
+  destructive: true,
   handler: ({ accept, promptText }) =>
     run({ name: 'handle_dialog', tabScoped: false, allowWithDialog: true, settle: false, snapshotAfter: true }, async () => {
       const text = await session.handleDialog(accept, promptText);
@@ -26,6 +27,7 @@ export const waitForDownload = defineTool({
     timeout: z.number().int().positive().max(55_000).optional().describe('最长等待毫秒数，默认 30000'),
   },
   readOnly: true,
+  idempotent: true,
   handler: ({ timeout }) =>
     run({ name: 'wait_for_download', tabScoped: false, settle: false, allowWithDialog: true, idempotent: true }, async () => {
       const done = await session.waitForDownloads(timeout ?? 30_000);

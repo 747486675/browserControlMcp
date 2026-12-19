@@ -1,7 +1,7 @@
 import { config } from '../config.js';
 import { log } from '../log.js';
 import { session, type PendingDialog } from '../browser/session.js';
-import { takeSnapshot } from '../browser/snapshot.js';
+import { takeSnapshot, takeSnapshotDetailed, type SnapshotDetailedResult, type SnapshotMode } from '../browser/snapshot.js';
 import type { Tab } from '../browser/tabs.js';
 import { ToolError, normalizeError } from './errors.js';
 
@@ -18,20 +18,28 @@ export interface ToolResult {
 export interface RunOptions {
   /** 工具名（日志用） */
   name: string;
-  /** 在当前标签页的串行队列里执行（默认 true） */
+  /** 在当前（或指定）标签页的串行队列里执行（默认 true） */
   tabScoped?: boolean;
+  /** 指定要操作的标签页 ID（不改变当前活动标签页，常用于后台只读工具） */
+  tabId?: string;
   /** 幂等操作：瞬时错误时可放心重试 */
   idempotent?: boolean;
   /** 动作后等待页面平静（默认 true） */
   settle?: boolean;
-  /** 结果末尾附上最新快照（默认 false） */
-  snapshotAfter?: boolean;
+  /** 结果末尾附带快照模式：false/'none' 不附带，true/'full' 全量，'auto' 大页小变更用 diff，'diff' 强制增量 */
+  snapshotAfter?: boolean | SnapshotMode;
   /** 有待处理对话框时也允许执行 */
   allowWithDialog?: boolean;
+  /** 写操作指纹（用于检测连续无变化空转/死循环） */
+  trackStuckKey?: string;
 }
 
 export interface ActionContext {
   tab: Tab;
+  /** 工具总超时触发时被 abort；副作用动作前应检查，避免超时返回后仍继续执行 */
+  signal: AbortSignal;
+  /** 在等待用户确认期间暂停工具总超时计时器（确认本身有独立的 confirmTimeoutMs 兜底） */
+  withPausedTimeout: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 export interface ActionOutput {
@@ -45,50 +53,154 @@ class DialogInterrupt {
   constructor(public dialog: PendingDialog) {}
 }
 
+class PausableDeadline {
+  private remaining: number;
+  private startedAt = 0;
+  private timer: NodeJS.Timeout | undefined;
+  private pauseDepth = 0;
+  private fired = false;
+  private stopped = false;
+
+  constructor(ms: number, private onExpire: () => void) {
+    this.remaining = Math.max(1, ms);
+    this.arm();
+  }
+
+  private arm() {
+    if (this.stopped || this.fired || this.pauseDepth > 0) return;
+    this.startedAt = Date.now();
+    this.timer = setTimeout(() => {
+      this.fired = true;
+      this.timer = undefined;
+      this.onExpire();
+    }, this.remaining);
+  }
+
+  pause() {
+    if (this.stopped || this.fired) return;
+    this.pauseDepth++;
+    if (this.pauseDepth === 1 && this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      const elapsed = Date.now() - this.startedAt;
+      // 恢复后至少留 5s 给后续动作完成，避免用户点“允许”后立刻撞上剩余几毫秒的超时
+      this.remaining = Math.max(5_000, this.remaining - elapsed);
+    }
+  }
+
+  resume() {
+    if (this.stopped || this.fired || this.pauseDepth === 0) return;
+    this.pauseDepth--;
+    if (this.pauseDepth === 0) this.arm();
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+}
+
+interface RunControl {
+  signal: AbortSignal;
+  withPausedTimeout: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+
+interface ResolvedRunOptions {
+  name: string;
+  tabScoped: boolean;
+  tabId: string | undefined;
+  idempotent: boolean;
+  settle: boolean;
+  snapshotMode: SnapshotMode;
+  allowWithDialog: boolean;
+  trackStuckKey: string | undefined;
+}
+
+function normalizeSnapshotMode(v: boolean | SnapshotMode | undefined): SnapshotMode {
+  if (v === true) return 'full';
+  if (!v || v === 'none') return 'none';
+  return v;
+}
+
 /**
  * 统一执行流水线：
- *   确保连接 → 检查对话框 → 取当前标签页 → 串行排队 →
- *   执行动作（与"对话框出现"赛跑）→ 等待页面平静 → 汇总事件 → 可选附带快照
- * 每一次调用都有总超时，任何错误都转换成带下一步建议的标准错误。
+ *   确保连接 → 检查对话框 → 取目标标签页 → 串行排队 →
+ *   执行动作（与"对话框出现"赛跑）→ 等待页面平静 → 汇总事件与诊断/空转检测 → 按需附带快照
+ * 每一次调用都有总超时（等待用户确认弹窗期间暂停计时），任何错误都转换成带下一步建议的标准错误。
  */
 export async function run(opts: RunOptions, action: (ctx: ActionContext) => Promise<ActionOutput | void>): Promise<ToolResult> {
   const started = Date.now();
-  const o = { tabScoped: true, idempotent: false, settle: true, snapshotAfter: false, allowWithDialog: false, ...opts };
-  let timer: NodeJS.Timeout | undefined;
+  const o: ResolvedRunOptions = {
+    name: opts.name,
+    tabScoped: opts.tabScoped ?? true,
+    tabId: opts.tabId?.trim() || undefined,
+    idempotent: opts.idempotent ?? false,
+    settle: opts.settle ?? true,
+    snapshotMode: normalizeSnapshotMode(opts.snapshotAfter),
+    allowWithDialog: opts.allowWithDialog ?? false,
+    trackStuckKey: opts.trackStuckKey,
+  };
+  const ac = new AbortController();
+  let deadline!: PausableDeadline;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new ToolError('TIMEOUT', `工具 ${o.name} 超过总时限 ${config.toolTimeout}ms`, { hint: '浏览器可能卡住了。可调用 browser_status 或 screenshot 查看状态。' })),
-      config.toolTimeout,
-    );
+    deadline = new PausableDeadline(config.toolTimeout, () => {
+      const err = new ToolError('TIMEOUT', `工具 ${o.name} 超过总时限 ${config.toolTimeout}ms`, {
+        hint: '浏览器可能卡住了。可调用 browser_status 或 screenshot 查看状态。',
+      });
+      ac.abort(err);
+      reject(err);
+    });
   });
+  const ctrl: RunControl = {
+    signal: ac.signal,
+    withPausedTimeout: async <T>(fn: () => Promise<T>): Promise<T> => {
+      deadline.pause();
+      try {
+        return await fn();
+      } finally {
+        deadline.resume();
+      }
+    },
+  };
+  const execPromise = execute(o, action, ctrl);
+  // 防止超时后后台 promise 延迟 reject 触发 unhandledRejection
+  execPromise.catch(() => undefined);
   try {
-    const result = await Promise.race([execute(o, action), timeout]);
+    const result = await Promise.race([execPromise, timeout]);
     log.info(`✓ ${o.name} ${Date.now() - started}ms`);
     return result;
   } catch (e) {
     const te = normalizeError(e);
     log.warn(`✗ ${o.name} ${te.code} ${te.message} (${Date.now() - started}ms)`);
-    return errorResult(te);
+    return await errorResult(te, o);
   } finally {
-    clearTimeout(timer);
+    deadline.stop();
   }
 }
 
-async function execute(o: Required<RunOptions>, action: (ctx: ActionContext) => Promise<ActionOutput | void>): Promise<ToolResult> {
+async function execute(
+  o: ResolvedRunOptions,
+  action: (ctx: ActionContext) => Promise<ActionOutput | void>,
+  ctrl: RunControl,
+): Promise<ToolResult> {
   for (let attempt = 0; ; attempt++) {
+    if (ctrl.signal.aborted) throw ctrl.signal.reason;
     try {
-      return await attemptOnce(o, action);
+      return await attemptOnce(o, action, ctrl);
     } catch (e) {
+      if (ctrl.signal.aborted) throw ctrl.signal.reason;
       let te = normalizeError(e);
       if ((te.code === 'TAB_CLOSED' || te.code === 'BROWSER_DISCONNECTED') && attempt === 0) {
         // 浏览器刚被关掉时，Playwright 可能还没收到断开事件；稍等再确认
         await sleep(300);
+        if (ctrl.signal.aborted) throw ctrl.signal.reason;
         if (!session.connected) {
           te = new ToolError('BROWSER_DISCONNECTED', te.message, { transient: true, beforeDispatch: true, cause: e });
         }
       }
       const retryable = te.transient && (o.idempotent || te.beforeDispatch);
-      if (attempt === 0 && retryable) {
+      if (attempt === 0 && retryable && !ctrl.signal.aborted) {
         log.info(`重试 ${o.name}：${te.code}`);
         await sleep(te.code === 'BROWSER_DISCONNECTED' ? 500 : 300);
         continue;
@@ -98,8 +210,25 @@ async function execute(o: Required<RunOptions>, action: (ctx: ActionContext) => 
   }
 }
 
-async function attemptOnce(o: Required<RunOptions>, action: (ctx: ActionContext) => Promise<ActionOutput | void>): Promise<ToolResult> {
+async function resolveTargetTab(tabId?: string): Promise<Tab> {
+  if (tabId) {
+    await session.ensure();
+    const t = session.tabs.byId(tabId);
+    if (!t || t.closed) {
+      throw new ToolError('TAB_CLOSED', `标签页 ${tabId} 不存在或已关闭`, { beforeDispatch: true });
+    }
+    return t;
+  }
+  return session.activeTab();
+}
+
+async function attemptOnce(
+  o: ResolvedRunOptions,
+  action: (ctx: ActionContext) => Promise<ActionOutput | void>,
+  ctrl: RunControl,
+): Promise<ToolResult> {
   await session.ensure();
+  if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
   const pending = session.activeDialog();
   if (pending && !o.allowWithDialog) {
@@ -108,20 +237,27 @@ async function attemptOnce(o: Required<RunOptions>, action: (ctx: ActionContext)
   }
 
   if (!o.tabScoped) {
-    const out = (await action({ tab: undefined as unknown as Tab })) || {};
-    return buildResult(o, out, undefined, false);
+    const out = (await action({ tab: undefined as unknown as Tab, signal: ctrl.signal, withPausedTimeout: ctrl.withPausedTimeout })) || {};
+    if (ctrl.signal.aborted) throw ctrl.signal.reason;
+    return buildResult(o, out, undefined, false, []);
   }
 
-  const tab = await session.activeTab();
+  const tab = await resolveTargetTab(o.tabId);
   return tab.enqueue(async () => {
-    if (tab.closed) throw new ToolError('TAB_CLOSED', `标签页 ${tab.id} 已关闭`, { beforeDispatch: true, transient: true });
-    if (await tab.ensureWindowShown()) session.pushEvent('浏览器窗口处于最小化状态（不会渲染，操作会卡住），已自动还原。');
+    if (ctrl.signal.aborted) throw ctrl.signal.reason;
+    if (tab.closed) throw new ToolError('TAB_CLOSED', `标签页 ${tab.id} 已关闭`, { beforeDispatch: true, transient: !o.tabId });
+    if (!o.tabId && (await tab.ensureWindowShown())) {
+      session.pushEvent('浏览器窗口处于最小化状态（不会渲染，操作会卡住），已自动还原。');
+    }
     const navBefore = tab.navCount;
+    const diagBefore = tab.diagSeq;
+    const netCountBefore = tab.networkFailures.length;
+    const consoleCountBefore = tab.consoleErrors.length;
     const dialogWatch = session.waitForDialog();
     let out: ActionOutput | void;
     let interruptedBy: PendingDialog | null = null;
     try {
-      const actionPromise = action({ tab });
+      const actionPromise = action({ tab, signal: ctrl.signal, withPausedTimeout: ctrl.withPausedTimeout });
       const res = await Promise.race([actionPromise, dialogWatch.promise.then((d) => new DialogInterrupt(d))]);
       if (res instanceof DialogInterrupt) {
         // 动作触发了对话框：动作本身会一直阻塞到对话框被处理，这里先返回，让 AI 调用 handle_dialog
@@ -136,19 +272,37 @@ async function attemptOnce(o: Required<RunOptions>, action: (ctx: ActionContext)
       dialogWatch.cancel();
     }
 
+    if (ctrl.signal.aborted) throw ctrl.signal.reason;
+
     if (interruptedBy) {
       return buildResult(
         o,
         { text: `${out?.text ?? '动作已执行'}\n⚠ 页面弹出了 ${interruptedBy.type} 对话框：「${interruptedBy.message}」。请调用 handle_dialog 处理（accept 确认 / dismiss 取消）。` },
         undefined,
         false,
+        [],
       );
     }
 
-    if (o.settle) await settle(tab, navBefore);
+    if (o.settle) await settleTab(tab, navBefore);
     log.debug(`${o.name}: settle 完成`);
+    if (ctrl.signal.aborted) throw ctrl.signal.reason;
+
     const navigated = tab.navCount !== navBefore;
-    return buildResult(o, out || {}, tab, navigated);
+    const extraEvents: string[] = [];
+    if (tab.diagSeq > diagBefore) {
+      const newNet = tab.networkFailures.slice(Math.min(netCountBefore, tab.networkFailures.length));
+      const newConsole = tab.consoleErrors.slice(Math.min(consoleCountBefore, tab.consoleErrors.length));
+      if (newNet.length) {
+        const last = newNet[newNet.length - 1];
+        const detail = last.status ? `${last.method} ${last.url} -> HTTP ${last.status}` : `${last.method} ${last.url} (${last.error})`;
+        extraEvents.push(`检测到 ${newNet.length} 个失败请求（如 ${detail}），可调用 page_diagnostics 查看详情`);
+      }
+      if (newConsole.length) {
+        extraEvents.push(`检测到 ${newConsole.length} 条控制台报错，可调用 page_diagnostics 查看详情`);
+      }
+    }
+    return buildResult(o, out || {}, tab, navigated, extraEvents);
   });
 }
 
@@ -158,7 +312,7 @@ async function attemptOnce(o: Required<RunOptions>, action: (ctx: ActionContext)
  * - 期间若发生跳转，等待 DOMContentLoaded；
  * - 网络空闲 settleQuiet 毫秒即返回；总时长不超过 settleMax。
  */
-async function settle(tab: Tab, navBefore: number): Promise<void> {
+export async function settleTab(tab: Tab, navBefore: number): Promise<void> {
   const actionEnd = Date.now();
   const deadline = actionEnd + config.settleMax;
   let navSeen = navBefore;
@@ -175,23 +329,28 @@ async function settle(tab: Tab, navBefore: number): Promise<void> {
   }
 }
 
-async function buildResult(o: Required<RunOptions>, out: ActionOutput, tab: Tab | undefined, navigated: boolean): Promise<ToolResult> {
+async function buildResult(
+  o: ResolvedRunOptions,
+  out: ActionOutput,
+  tab: Tab | undefined,
+  navigated: boolean,
+  extraEvents: string[],
+): Promise<ToolResult> {
   const parts: string[] = [];
   if (out.text) parts.push(out.text);
 
-  let snap: string | null = null;
+  let snapRes: SnapshotDetailedResult | null = null;
   let snapNote = '';
-  if (o.snapshotAfter && !session.activeDialog()) {
-    // 动作可能打开了新标签页并自动切换，快照取"当前"标签页
-    const current = session.tabs.active ?? tab;
+  const current = o.tabId ? tab : (session.tabs.active ?? tab);
+  if (o.snapshotMode !== 'none' && !session.activeDialog()) {
     if (current && !current.closed) {
       // 快照期间如果弹出对话框，页面会被阻塞，快照也会卡住，所以同样要与"对话框出现"赛跑
       const watch = session.waitForDialog();
-      const snapPromise = takeSnapshot(current);
+      const snapPromise = takeSnapshotDetailed(current, { mode: o.snapshotMode });
       try {
         const res = await Promise.race([snapPromise, watch.promise.then(() => null)]);
         if (res === null) snapPromise.catch(() => undefined);
-        snap = res;
+        snapRes = res;
       } catch (e) {
         snapNote = `（快照获取失败：${normalizeError(e).message}。可稍后调用 snapshot）`;
       } finally {
@@ -200,14 +359,25 @@ async function buildResult(o: Required<RunOptions>, out: ActionOutput, tab: Tab 
     }
   }
 
-  const events = [...session.drainEvents(), ...session.collectDownloadEvents()];
+  const events = [...session.drainEvents(), ...session.collectDownloadEvents(), ...extraEvents];
   if (navigated && tab) events.unshift(`页面已跳转到：${tab.page.url()}`);
+
+  // 空转/死循环检测：写操作连续 2 次以上未引起 URL 或快照变化时主动预警
+  if (o.trackStuckKey && snapRes && current && current === tab && !navigated) {
+    const streak = current.recordActionOutcome(o.trackStuckKey, current.page.url(), snapRes.hash);
+    if (streak >= 2) {
+      events.push(
+        `⚠ 连续 ${streak} 次执行「${o.trackStuckKey}」后页面未发生变化。该元素可能未绑定事件、被逻辑拦截或已到边界，建议换用父/子元素、screenshot(annotate=true) 检查视觉状态，或调用 page_diagnostics 查看接口/脚本报错。`,
+      );
+    }
+  }
+
   const pd = session.activeDialog();
   if (pd && !parts.some((p) => p.includes('handle_dialog'))) {
     events.push(`⚠ 页面弹出了 ${pd.type} 对话框：「${pd.message}」，请调用 handle_dialog 处理（accept 确认 / dismiss 取消）。`);
   }
   if (events.length) parts.push(`事件：\n${events.map((e) => `- ${e}`).join('\n')}`);
-  if (snap) parts.push(`当前页面快照：\n${snap}`);
+  if (snapRes) parts.push(`当前页面快照：\n${snapRes.text}`);
   if (snapNote) parts.push(snapNote);
 
   const content: Content[] = [{ type: 'text', text: parts.join('\n\n') || 'OK' }];
@@ -215,9 +385,31 @@ async function buildResult(o: Required<RunOptions>, out: ActionOutput, tab: Tab 
   return { content };
 }
 
-function errorResult(te: ToolError): ToolResult {
+async function errorResult(te: ToolError, o: ResolvedRunOptions): Promise<ToolResult> {
   const events = [...session.drainEvents(), ...session.collectDownloadEvents()];
   let text = `错误 [${te.code}]：${te.message}\n建议：${te.hint}`;
   if (events.length) text += `\n\n事件：\n${events.map((e) => `- ${e}`).join('\n')}`;
+
+  // REF_STALE / ELEMENT_NOT_INTERACTABLE 时自动附带一份轻量可交互元素快照，省掉 AI 额外调一次 snapshot
+  if ((te.code === 'REF_STALE' || te.code === 'ELEMENT_NOT_INTERACTABLE') && session.connected && !session.activeDialog()) {
+    const target = o.tabId ? session.tabs.byId(o.tabId) : session.tabs.active;
+    if (target && !target.closed) {
+      const watch = session.waitForDialog();
+      const snapPromise = takeSnapshot(target, { interactiveOnly: true, maxChars: 8_000, updateCache: false });
+      try {
+        const snap = await Promise.race([
+          snapPromise,
+          watch.promise.then(() => null),
+          sleep(2_000).then(() => null),
+        ]);
+        if (snap) text += `\n\n当前页面可交互元素快照（供直接重试）：\n${snap}`;
+        else snapPromise.catch(() => undefined);
+      } catch {
+        /* 恢复快照失败不影响主错误返回 */
+      } finally {
+        watch.cancel();
+      }
+    }
+  }
   return { content: [{ type: 'text', text }], isError: true };
 }

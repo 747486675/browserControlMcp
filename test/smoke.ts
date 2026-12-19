@@ -10,7 +10,7 @@
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -229,7 +229,21 @@ async function main() {
   await test('列出工具', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name);
-    for (const n of ['navigate', 'snapshot', 'click', 'type', 'tabs', 'handle_dialog', 'wait_for_download']) expect(names.includes(n), `缺少工具 ${n}`);
+    for (const n of [
+      'navigate',
+      'snapshot',
+      'click',
+      'type',
+      'fill_form',
+      'upload_file',
+      'drag',
+      'click_at',
+      'page_diagnostics',
+      'tabs',
+      'handle_dialog',
+      'wait_for_download',
+    ])
+      expect(names.includes(n), `缺少工具 ${n}`);
   });
 
   await test('自动启动浏览器 + 状态', async () => {
@@ -428,14 +442,17 @@ async function main() {
     expect(s.text.includes('最小化'), '应报告已还原最小化窗口', s.text);
   });
 
-  await test('大页面：navigate 不带快照 + find 定位并点击', async () => {
+  await test('大页面：navigate 不带快照 + find 定位并点击（自动增量 Diff）', async () => {
     const r = await call('navigate', { url: U('bigtable.html'), snapshot: false });
     expect(!r.isError && !r.text.includes('当前页面快照') && r.text.length < 2000, 'snapshot=false 不应附带快照', r.text.slice(0, 500));
-    const f = await call('find', { text: '预订 T257' });
+    // 先缓存一次整页快照，使后续大页小变更触发 auto 增量 Diff
+    await call('snapshot');
+    const f = await call('find', { text: '预订 T257', role: 'button' });
     const m = f.text.match(/\[ref=(\w+)\]/);
-    expect(m && f.text.includes('T257'), 'find 应返回带 ref 的匹配项', f.text);
+    expect(m && f.text.includes('T257'), 'find(role=button) 应返回带 ref 的匹配项', f.text);
     const c = await call('click', { ref: m![1] });
     expect(!c.isError && c.text.includes('booked T257'), '通过 find 的 ref 应能点击', c.text.slice(0, 500));
+    expect(c.text.includes('增量快照') && c.text.length < 4000, '大页小变更在 auto 模式下应返回精简增量快照', `len=${c.text.length}\n${c.text.slice(0, 500)}`);
   });
 
   await test('大页面：read_text 分段读完整张表', async () => {
@@ -461,6 +478,116 @@ async function main() {
     expect(!part.isError && part.text.includes('局部快照') && part.text.length < 2_000, '局部快照（depth=1）应很小', part.text.slice(0, 300));
     const shallow = await call('snapshot', { depth: 2 });
     expect(!shallow.isError && shallow.text.length < 5_000, 'depth=2 的快照应很短', String(shallow.text.length));
+  });
+
+  await test('上传文件：直接 input[type=file] 与按钮触发选择器', async () => {
+    const tmpFile = join(tmpdir(), 'browser-mcp-smoke-upload.txt');
+    writeFileSync(tmpFile, 'upload smoke content');
+    try {
+      const r = await call('navigate', { url: U('upload.html') });
+      const u1 = await call('upload_file', { ref: ref(r.text, 'button', 'Direct File'), paths: [tmpFile] });
+      expect(!u1.isError && u1.text.includes('direct:browser-mcp-smoke-upload.txt'), '直接 input[type=file] 上传失败', u1.text);
+      const u2 = await call('upload_file', { ref: ref(u1.text, 'button', 'Choose Attachment'), paths: [tmpFile] });
+      expect(!u2.isError && u2.text.includes('chooser:browser-mcp-smoke-upload.txt'), '按钮触发 filechooser 上传失败', u2.text);
+      const bad = await call('upload_file', { ref: ref(u2.text, 'button', 'Choose Attachment'), paths: [join(tmpdir(), 'definitely-missing-file-12345.txt')] });
+      expect(bad.isError && bad.text.includes('INVALID_ARGUMENT'), '不存在的文件应返回 INVALID_ARGUMENT', bad.text);
+    } finally {
+      rmSync(tmpFile, { force: true });
+    }
+  });
+
+  await test('网址协议白名单：拦截 file/javascript/data 协议', async () => {
+    for (const badUrl of ['file:///C:/Windows/win.ini', 'javascript:alert(1)', 'data:text/html,<h1>hi</h1>']) {
+      const r = await call('navigate', { url: badUrl });
+      expect(r.isError && r.text.includes('INVALID_ARGUMENT'), `应拦截 ${badUrl}`, r.text);
+    }
+  });
+
+  await test('批量填表 fill_form + 富文本追加 + interactiveOnly', async () => {
+    const r = await call('navigate', { url: U('advanced.html') });
+    const compact = await call('snapshot', { interactiveOnly: true });
+    expect(!compact.isError && compact.text.includes('仅可交互元素') && compact.text.includes('Submit Batch'), 'interactiveOnly 快照异常', compact.text);
+
+    // 富文本追加（clear=false）：contenteditable 的文本通过 read_text 读取验证
+    const richRef = ref(r.text, 'textbox', 'Rich Note');
+    const app = await call('type', { ref: richRef, text: ' More', clear: false });
+    expect(!app.isError, 'contenteditable 追加输入失败', app.text);
+    const richRead = await call('read_text', { ref: richRef });
+    expect(!richRead.isError && richRead.text.includes('Init More'), 'contenteditable 追加输入未生效', richRead.text);
+
+    // 批量填表：文本框 + 下拉框 + 复选框 + 富文本覆盖 + 提交
+    const bf = await call('fill_form', {
+      fields: [
+        { ref: ref(r.text, 'textbox', 'User'), value: 'Alice' },
+        { ref: ref(r.text, 'combobox', 'Role'), value: 'PM' },
+        { ref: ref(r.text, 'checkbox', 'Agree Terms'), value: true },
+        { ref: richRef, value: 'CleanNote', clear: true },
+      ],
+      submitRef: ref(r.text, 'button', 'Submit Batch'),
+    });
+    expect(!bf.isError && bf.text.includes('batch:Alice/pm/true/CleanNote'), 'fill_form 批量填表结果不对', bf.text);
+  });
+
+  await test('容器内滚动 + 拖拽 drag + 坐标点击 click_at + SoM 标注截图', async () => {
+    const r = await call('navigate', { url: U('advanced.html') });
+    const boxRef = ref(r.text, 'region', 'Scroll List');
+    const sc = await call('scroll', { ref: boxRef, direction: 'down', amount: 150 });
+    expect(!sc.isError && sc.text.includes('容器') && sc.text.includes('进度'), '容器内滚动应报告进度', sc.text);
+
+    const dr = await call('drag', { fromRef: ref(r.text, 'button', 'Slider'), offsetX: 80, offsetY: 0 });
+    expect(!dr.isError && /drag:7\d|drag:8\d/.test(dr.text), 'drag 偏移拖拽未生效', dr.text);
+
+    const som = await call('screenshot', { annotate: true });
+    expect(!som.isError && som.images === 1 && som.text.includes('已标注') && som.text.includes('视口'), 'SoM 标注截图失败', som.text);
+
+    // 通过 click_at 点中页面上的 canvas（利用 find 或固定位置不依赖 ref）
+    const pad = await call('click_at', { x: 80, y: 40, element: '测试点击区域' });
+    expect(!pad.isError, 'click_at 坐标点击失败', pad.text);
+  });
+
+  await test('read_text Markdown 模式 + page_diagnostics 脱敏诊断 + 死循环检测 + 后台 tabId', async () => {
+    const r = await call('navigate', { url: U('advanced.html') });
+    const md = await call('read_text', { format: 'markdown' });
+    expect(
+      !md.isError && md.text.includes('| Item | Price |') && md.text.includes('[Official Docs](https://example.com/docs)'),
+      'Markdown 读取应保留表格和链接',
+      md.text,
+    );
+
+    // 触发 400 接口与 console.error，检查事件提示及敏感参数脱敏
+    const trig = await call('click', { ref: ref(r.text, 'button', 'Trigger Error') });
+    expect(!trig.isError && trig.text.includes('page_diagnostics'), '失败请求应在事件里提示 page_diagnostics', trig.text);
+    const diag = await call('page_diagnostics', { clear: true });
+    expect(
+      !diag.isError &&
+        diag.text.includes('HTTP 400') &&
+        diag.text.includes('手机号格式错误') &&
+        diag.text.includes('boom from test console') &&
+        !diag.text.includes('supersecret123'),
+      'page_diagnostics 应包含报错详情且脱敏 token 参数',
+      diag.text,
+    );
+
+    // 连续点击无效按钮触发空转/死循环预警
+    const deadRef = ref(r.text, 'button', 'Dead Button');
+    await call('click', { ref: deadRef });
+    const loop = await call('click', { ref: deadRef });
+    expect(!loop.isError && loop.text.includes('连续 2 次'), '连续无变化点击应触发空转预警', loop.text);
+
+    // wait_for(urlIncludes)
+    await call('click', { ref: ref(r.text, 'button', 'Delayed URL'), snapshot: 'none' });
+    const wf = await call('wait_for', { urlIncludes: 'done=1', timeout: 5000 });
+    expect(!wf.isError && wf.text.includes('done=1'), 'wait_for(urlIncludes) 未等待成功', wf.text);
+
+    // 后台 tabId 读取不切换当前活动标签页
+    const listBefore = await call('tabs', { action: 'list' });
+    const firstId = listBefore.text.match(/\*\s+(t\d+)/)![1];
+    await call('tabs', { action: 'new', url: U('target.html'), snapshot: false });
+    const bgRead = await call('read_text', { tabId: firstId });
+    expect(!bgRead.isError && bgRead.text.includes('Advanced Test Page'), '后台 tabId 读取失败', bgRead.text);
+    const listAfter = await call('tabs', { action: 'list' });
+    expect(!listAfter.text.includes(`* ${firstId}`), '后台读取不应切换当前活动标签页', listAfter.text);
+    await call('tabs', { action: 'close' });
   });
 
   await test('截图', async () => {
@@ -616,6 +743,35 @@ async function extensionTests(U: (p: string) => string) {
     const list = await call('tabs', { action: 'list' });
     expect(!list.text.includes('?drag'), '拖出分组的标签页不应再被 AI 控制', list.text);
     await swEval(`chrome.tabs.query({}).then(ts=>{const t=ts.find(x=>x.url.includes('?drag'));return t?chrome.tabs.remove(t.id).then(()=>true):true})`);
+  });
+
+  await test('插件：重命名 AI 分组后，AI 立即失去控制', async () => {
+    await call('navigate', { url: U('target.html') + '?rename' });
+    await swEval(`chrome.tabGroups.query({title:'AI'}).then(async gs=>{for(const g of gs)await chrome.tabGroups.update(g.id,{title:'Personal'});return gs.length})`);
+    await new Promise((r) => setTimeout(r, 500));
+    const list = await call('tabs', { action: 'list' });
+    expect(!list.text.includes('?rename'), '改名分组后 AI 不应再控制其中标签页', list.text);
+    await swEval(`chrome.tabs.query({}).then(async ts=>{for(const t of ts)if(t.url.includes('?rename'))await chrome.tabs.remove(t.id);return true})`);
+  });
+
+  await test('插件：只读模式下禁止写操作（READONLY_MODE），允许读取', async () => {
+    const popup = await openUserTab(`chrome-extension://${EXT_ID}/popup.html`);
+    await new Promise((r) => setTimeout(r, 800));
+    await popup.eval(`document.getElementById('readonly').click(), true`);
+    await new Promise((r) => setTimeout(r, 600));
+    const badge = await swEval(`chrome.action.getBadgeText({})`);
+    const nav = await call('navigate', { url: U('safety.html') });
+    expect(!nav.isError, '只读模式下应允许 navigate 与 snapshot', nav.text);
+    const denied = await call('click', { ref: ref(nav.text, 'button', '查看详情') });
+    expect(denied.isError && denied.text.includes('READONLY_MODE'), '只读模式下点击应返回 READONLY_MODE', denied.text);
+    expect(badge === '读', '只读模式徽标应显示"读"', String(badge));
+    await popup.eval(`document.getElementById('readonly').click(), true`);
+    await new Promise((r) => setTimeout(r, 600));
+    await cdpOnce(
+      ((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as any).webSocketDebuggerUrl,
+      'Target.closeTarget',
+      { targetId: popup.id },
+    );
   });
 
   await test('插件：点"全部停止"后 AI 被拒绝（USER_PAUSED），恢复后可继续', async () => {

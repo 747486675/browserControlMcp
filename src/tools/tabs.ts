@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { session } from '../browser/session.js';
 import { ToolError } from '../core/errors.js';
-import { run } from '../core/executor.js';
+import { run, settleTab } from '../core/executor.js';
+import { audit } from '../safety/audit.js';
 import { normalizeUrl } from './navigation.js';
 import { defineTool } from './types.js';
 
@@ -13,15 +14,26 @@ export const tabs = defineTool({
     action: z.enum(['list', 'new', 'select', 'close']),
     id: z.string().optional().describe('标签页 ID，如 t2（select/close 用）'),
     url: z.string().optional().describe('new 时打开的网址'),
+    snapshot: z.boolean().optional().describe('new/select 后是否附带快照，默认 true'),
   },
-  handler: ({ action, id, url }) =>
+  destructive: true,
+  handler: ({ action, id, url, snapshot: withSnapshot }) =>
     run(
-      { name: `tabs ${action}`, tabScoped: false, settle: false, idempotent: action === 'list', allowWithDialog: action === 'list', snapshotAfter: action !== 'list' && action !== 'close' },
+      {
+        name: `tabs ${action}`,
+        tabScoped: false,
+        settle: false,
+        idempotent: action === 'list',
+        allowWithDialog: action === 'list',
+        snapshotAfter: action !== 'list' && action !== 'close' && withSnapshot !== false,
+      },
       async () => {
         switch (action) {
           case 'new': {
             const target = url ? normalizeUrl(url) : undefined;
+            if (target) audit({ action: 'navigate', url: target, decision: 'allowed' });
             const t = await session.newTab(target);
+            if (target) await settleTab(t, t.navCount);
             return { text: `已新建并切换到标签页 ${t.id}` };
           }
           case 'select': {

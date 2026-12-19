@@ -1,6 +1,48 @@
-import type { CDPSession, Page, Request } from 'playwright-core';
+import type { CDPSession, ConsoleMessage, Page, Request, Response } from 'playwright-core';
 import { config } from '../config.js';
 import { log } from '../log.js';
+
+export interface SnapshotRecord {
+  url: string;
+  lines: string[];
+  hash: string;
+}
+
+export interface ConsoleErrorEntry {
+  time: string;
+  kind: 'console' | 'pageerror';
+  text: string;
+}
+
+export interface NetworkFailureEntry {
+  time: string;
+  method: string;
+  url: string;
+  status?: number;
+  error?: string;
+  bodySnippet?: string;
+}
+
+const SENSITIVE_QUERY_RE = /^(token|access_?token|refresh_?token|id_?token|auth|authorization|key|api_?key|secret|password|passwd|pwd|sig|signature|code|session|sid|cookie)$/i;
+
+/** 脱敏诊断 URL 中的敏感查询参数，绝不记录凭据 */
+export function sanitizeDiagUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    for (const k of [...u.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_RE.test(k)) u.searchParams.set(k, '[REDACTED]');
+    }
+    const s = u.toString();
+    return s.length > 240 ? s.slice(0, 240) + '…' : s;
+  } catch {
+    return rawUrl.slice(0, 240);
+  }
+}
+
+function truncateText(s: string, max = 300): string {
+  const clean = s.replace(/\s+/g, ' ').trim();
+  return clean.length > max ? clean.slice(0, max) + '…' : clean;
+}
 
 /** 每个标签页的运行时状态 */
 export class Tab {
@@ -11,6 +53,14 @@ export class Tab {
   lastNetActivity = Date.now();
   /** 主框架导航计数，用于检测动作是否引发了跳转 */
   navCount = 0;
+  /** 上一次完整快照缓存（用于增量 Diff 与无变化检测） */
+  lastSnapshot: SnapshotRecord | null = null;
+  /** 最近控制台报错与失败网络请求（环形缓冲，各最多 20 条） */
+  readonly consoleErrors: ConsoleErrorEntry[] = [];
+  readonly networkFailures: NetworkFailureEntry[] = [];
+  /** 诊断事件递增序号，用于检测单次动作期间是否新产生错误 */
+  diagSeq = 0;
+  private recentActions: { key: string; url: string; snapHash: string }[] = [];
   private cdp: CDPSession | null = null;
   /** 串行队列：同一标签页上的动作不会交错执行 */
   private chain: Promise<unknown> = Promise.resolve();
@@ -31,14 +81,100 @@ export class Tab {
     };
     page.on('request', onStart);
     page.on('requestfinished', onEnd);
-    page.on('requestfailed', onEnd);
+    page.on('requestfailed', (r: Request) => {
+      onEnd(r);
+      const rt = r.resourceType();
+      if (rt !== 'xhr' && rt !== 'fetch' && rt !== 'document') return;
+      const errText = r.failure()?.errorText || 'request failed';
+      // 忽略页面跳转主动取消的请求，减少噪音
+      if (/ERR_ABORTED/i.test(errText)) return;
+      this.pushNetworkFailure({
+        time: new Date().toISOString(),
+        method: r.method(),
+        url: sanitizeDiagUrl(r.url()),
+        error: truncateText(errText, 160),
+      });
+    });
+    page.on('response', (res: Response) => {
+      const status = res.status();
+      if (status < 400) return;
+      const req = res.request();
+      const rt = req.resourceType();
+      if (rt !== 'xhr' && rt !== 'fetch' && rt !== 'document') return;
+      const entry: NetworkFailureEntry = {
+        time: new Date().toISOString(),
+        method: req.method(),
+        url: sanitizeDiagUrl(res.url()),
+        status,
+      };
+      this.pushNetworkFailure(entry);
+      const ct = (res.headers()['content-type'] || '').toLowerCase();
+      if (ct.includes('json') || ct.includes('text/') || ct.includes('xml')) {
+        void res
+          .text()
+          .then((body) => {
+            if (body) entry.bodySnippet = truncateText(body, 300);
+          })
+          .catch(() => undefined);
+      }
+    });
+    page.on('console', (msg: ConsoleMessage) => {
+      if (msg.type() !== 'error') return;
+      this.pushConsoleError({
+        time: new Date().toISOString(),
+        kind: 'console',
+        text: truncateText(msg.text(), 300),
+      });
+    });
+    page.on('pageerror', (err: Error) => {
+      this.pushConsoleError({
+        time: new Date().toISOString(),
+        kind: 'pageerror',
+        text: truncateText(err?.message || String(err), 300),
+      });
+    });
     page.on('framenavigated', (f) => {
       if (f === page.mainFrame()) {
         this.navCount++;
         this.inflight.clear();
         this.lastNetActivity = Date.now();
+        this.lastSnapshot = null;
+        this.recentActions = [];
       }
     });
+  }
+
+  private pushConsoleError(entry: ConsoleErrorEntry) {
+    this.consoleErrors.push(entry);
+    if (this.consoleErrors.length > 20) this.consoleErrors.shift();
+    this.diagSeq++;
+  }
+
+  private pushNetworkFailure(entry: NetworkFailureEntry) {
+    this.networkFailures.push(entry);
+    if (this.networkFailures.length > 20) this.networkFailures.shift();
+    this.diagSeq++;
+  }
+
+  clearDiagnostics() {
+    this.consoleErrors.length = 0;
+    this.networkFailures.length = 0;
+  }
+
+  /**
+   * 记录写操作后的页面状态指纹，返回连续出现“相同动作 + 相同 URL + 相同快照”的次数。
+   * 达到 >= 2 次时用于提醒 AI 可能陷入无效重试/死循环。
+   */
+  recordActionOutcome(key: string, url: string, snapHash: string): number {
+    this.recentActions.push({ key, url, snapHash });
+    if (this.recentActions.length > 5) this.recentActions.shift();
+    let streak = 0;
+    for (let i = this.recentActions.length - 1; i >= 0; i--) {
+      const r = this.recentActions[i];
+      if (r.key === key && r.url === url && r.snapHash === snapHash) streak++;
+      else break;
+    }
+    return streak;
   }
 
   /** 把任务排进本标签页的串行队列 */

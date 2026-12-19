@@ -15,6 +15,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { config } from '../config.js';
 import { ToolError } from '../core/errors.js';
 import { log } from '../log.js';
+import { invalidatePolicyCache } from '../safety/policy.js';
 import { BrowserModel, type CDPMessage } from './browserModel.js';
 import { EXTENSION_ID, EXTENSION_ORIGIN, PROTOCOL_VERSION } from './constants.js';
 
@@ -84,6 +85,7 @@ class ExtensionConnection {
 export interface RelayEvents {
   paused: [];
   resumed: [];
+  'mode-changed': [readOnly: boolean];
   'extension-connected': [];
   'extension-disconnected': [reason: string];
   'download-created': [item: any];
@@ -103,6 +105,7 @@ export class RelayServer extends EventEmitter<RelayEvents> {
   readonly model: BrowserModel;
   private readonly cdpPath = `/cdp/${randomUUID()}`;
   paused = false;
+  readOnly = false;
   extensionVersion = '';
 
   constructor() {
@@ -320,14 +323,23 @@ export class RelayServer extends EventEmitter<RelayEvents> {
         break;
       case 'extension.initialized':
         this.paused = !!params?.paused;
+        this.readOnly = !!params?.readOnly;
+        invalidatePolicyCache();
         this.ready = true;
         for (const w of this.readyWaiters) w();
         this.readyWaiters.clear();
         this.emit('extension-connected');
         break;
+      case 'extension.modeChanged':
+        this.readOnly = !!params?.readOnly;
+        invalidatePolicyCache();
+        log.info(`用户在插件中${this.readOnly ? '开启' : '关闭'}了只读模式`);
+        this.emit('mode-changed', this.readOnly);
+        break;
       case 'extension.paused':
         log.warn('用户在插件中暂停了 AI 控制');
         this.paused = true;
+        invalidatePolicyCache();
         this.emit('paused');
         // 所有标签页已被插件释放；让 Playwright 端看到断开，后续调用会得到 USER_PAUSED
         this.model.clearAll();
@@ -336,6 +348,7 @@ export class RelayServer extends EventEmitter<RelayEvents> {
       case 'extension.resumed':
         log.info('用户恢复了 AI 控制');
         this.paused = false;
+        invalidatePolicyCache();
         this.emit('resumed');
         break;
       case 'downloads.created':
@@ -369,18 +382,19 @@ export class RelayServer extends EventEmitter<RelayEvents> {
         this.wakeExtension();
       }
       await new Promise<void>((resolve) => {
-        const t = setTimeout(done, 250);
-        function done() {
+        const done = () => {
           clearTimeout(t);
+          this.readyWaiters.delete(done);
           resolve();
-        }
+        };
+        const t = setTimeout(done, 250);
         this.readyWaiters.add(done);
       });
     }
     if (!this.extensionReady) {
       throw new ToolError('EXTENSION_NOT_CONNECTED', `等待 ${Math.round(timeoutMs / 1000)} 秒后浏览器插件仍未连接`, {
         hint:
-          '请确认：1) Chrome 已打开，且已安装并启用 browser-mcp 插件（chrome://extensions，开发者模式→加载已解压的扩展程序→选择项目里的 extension 文件夹）；' +
+          '请确认：1) Chrome 已打开，且已安装并启用 browser-mcp 插件（先运行 npx -y browsercontrol-mcp setup-extension，再在 chrome://extensions 加载 ~/.browser-mcp/extension）；' +
           `2) 插件弹窗里显示的端口是 ${this.port}；3) 插件没有被设为"暂停"。`,
       });
     }
@@ -417,10 +431,20 @@ export class RelayServer extends EventEmitter<RelayEvents> {
     }
     this.cdp = ws;
     this.model.connectOverCDP((m) => this.sendToCdp(m));
-    ws.on('message', (data) => void this.onPlaywrightMessage(JSON.parse(data.toString())));
+    ws.on('message', (data) => {
+      let msg: CDPMessage;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch (e) {
+        log.warn('忽略无效的 CDP 消息', e);
+        return;
+      }
+      void this.onPlaywrightMessage(msg);
+    });
     ws.on('close', () => {
       if (this.cdp !== ws) return;
       this.cdp = null;
+      this.browserSessions.clear();
       log.info('Playwright 连接关闭，释放插件调试器');
       void this.model.reset();
     });
@@ -430,6 +454,7 @@ export class RelayServer extends EventEmitter<RelayEvents> {
   private closeCdp(reason: string) {
     if (this.cdp?.readyState === WebSocket.OPEN) this.cdp.close(1000, reason);
     this.cdp = null;
+    this.browserSessions.clear();
   }
 
   private sendToCdp(m: CDPMessage) {

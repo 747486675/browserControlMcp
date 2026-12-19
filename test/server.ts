@@ -27,6 +27,11 @@ export function startServer(port = 0): Promise<{ url: string; close: () => void 
       }, Number(u.searchParams.get('ms') || 800));
       return;
     }
+    if (u.pathname === '/api/fail') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'invalid_phone', msg: '手机号格式错误' }));
+      return;
+    }
     const file = join(FIXTURES, u.pathname === '/' ? 'index.html' : u.pathname);
     if (!file.startsWith(FIXTURES) || !existsSync(file)) {
       res.writeHead(404);

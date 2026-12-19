@@ -150,6 +150,9 @@ export class BrowserSession {
     relay.on('handed-off', () => this.pushEvent('另一个 AI 会话接管了浏览器插件；本会话再次调用时会自动接管回来。'));
     relay.on('paused', () => this.pushEvent('用户在浏览器插件里点了"全部停止"，AI 控制已暂停。'));
     relay.on('resumed', () => this.pushEvent('用户已在浏览器插件里恢复 AI 控制。'));
+    relay.on('mode-changed', (readOnly) =>
+      this.pushEvent(readOnly ? '用户已在浏览器插件里开启"只读模式"（仅允许浏览与读取，禁止写操作）。' : '用户已在浏览器插件里关闭"只读模式"，恢复正常读写。'),
+    );
     relay.on('blocked-tab-closed', (url) =>
       this.pushEvent(`连接时发现一个 AI 标签页卡在残留的对话框上，已关闭：${url}（如需要可重新打开）`),
     );
@@ -333,7 +336,7 @@ export class BrowserSession {
       rec = {
         id: ++this.downloadSeq,
         url: item.url ?? '',
-        suggestedFilename: basename(item.filename || '') || basename(new URL(item.url || 'http://x/download').pathname) || 'download',
+        suggestedFilename: basename((item.filename || '').replace(/\\/g, '/')) || safeUrlBasename(item.url) || 'download',
         state: 'in_progress',
         startedAt: Date.now(),
         announced: false,
@@ -378,6 +381,10 @@ export class BrowserSession {
 
   /** 等待下载结束：返回尚未报告的已结束下载；若没有则等待新的下载完成，直到超时 */
   async waitForDownloads(timeoutMs: number): Promise<DownloadRecord[]> {
+    // 插件模式下通知扩展延长下载监听窗口，避免服务端慢生成（>15s）才开始下载时漏报
+    if (config.mode === 'extension') {
+      await getRelay().callExtension('downloads.watch', [timeoutMs + 5_000], 3_000).catch(() => undefined);
+    }
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const done = this.downloads.filter((r) => !r.claimed && r.state !== 'in_progress');
@@ -414,6 +421,15 @@ function formatSize(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function safeUrlBasename(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  try {
+    return basename(new URL(rawUrl).pathname);
+  } catch {
+    return '';
+  }
 }
 
 /** 生成不重名的保存路径：a.txt -> a (1).txt */

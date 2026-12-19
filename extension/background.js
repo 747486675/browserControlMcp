@@ -7,9 +7,11 @@ const state = {
   ws: null,
   ready: false, // 已发送 extension.initialized
   paused: false,
+  readOnly: false, // 只读模式：仅允许浏览与读取，禁止写操作
   aiTabs: new Set(), // AI 可控制的标签页
   attached: new Set(), // 已附加调试器的标签页
   lastActivity: 0, // 最近一次收到 MCP 指令的时间（用于判断下载是否由 AI 触发）
+  downloadWatchUntil: 0, // wait_for_download 显式监听下载的截止时间戳
   backoff: 1000,
   reconnectTimer: null,
   pingTimer: null,
@@ -25,7 +27,8 @@ globalThis.__bmcp = state; // 便于在 chrome://extensions 的 service worker �
 // ---------------- 设置 ----------------
 
 async function settings() {
-  const s = await chrome.storage.local.get(['port', 'token', 'paused', 'sensitive', 'trusted']);
+  const s = await chrome.storage.local.get(['port', 'token', 'paused', 'readOnly', 'sensitive', 'trusted']);
+  const sess = await chrome.storage.session?.get(['sessionTrusted']).catch(() => ({})) ?? {};
   if (!s.token) {
     const bytes = crypto.getRandomValues(new Uint8Array(24));
     s.token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -35,8 +38,10 @@ async function settings() {
     port: Number(s.port) || DEFAULT_PORT,
     token: s.token,
     paused: !!s.paused,
+    readOnly: !!s.readOnly,
     sensitive: Array.isArray(s.sensitive) ? s.sensitive : DEFAULT_SENSITIVE,
     trusted: Array.isArray(s.trusted) ? s.trusted : [],
+    sessionTrusted: Array.isArray(sess.sessionTrusted) ? sess.sessionTrusted : [],
   };
 }
 
@@ -54,6 +59,7 @@ async function doConnect() {
   clearTimeout(state.reconnectTimer);
   const s = await settings();
   state.paused = s.paused;
+  state.readOnly = s.readOnly;
   // 先用 HTTP 探测端口，避免对未启动的 MCP 反复发起 WebSocket 而在扩展错误页刷屏
   try {
     await fetch(`http://127.0.0.1:${s.port}/`, { signal: AbortSignal.timeout(1500) });
@@ -77,7 +83,13 @@ async function doConnect() {
     else if (!state.lastError) state.lastError = 'MCP 已断开';
     void detachAll();
     updateBadge();
-    scheduleReconnect(ev.code === 4001 ? 30_000 : undefined);
+    if (ev.reason === 'handoff') {
+      // 另一个 MCP 实例接管端口：跳过 1s 退避，150ms 内快速重连
+      state.backoff = 1000;
+      scheduleReconnect(150);
+    } else {
+      scheduleReconnect(ev.code === 4001 ? 30_000 : undefined);
+    }
   };
   // 等到连接建立或失败，保证 connect() 串行
   await new Promise((resolve) => {
@@ -116,7 +128,7 @@ async function sendInitial() {
       if (tab) emit('chrome.tabs.onCreated', [tab]);
     }
   }
-  emit('extension.initialized', { paused: state.paused, version: chrome.runtime.getManifest().version });
+  emit('extension.initialized', { paused: state.paused, readOnly: state.readOnly, version: chrome.runtime.getManifest().version });
   state.ready = true;
   updateBadge();
 }
@@ -232,17 +244,41 @@ const RPC = {
   async 'ui.confirm'(req) {
     return await confirmAction(req);
   },
-  async 'policy.get'() {
-    const s = await settings();
-    return { sensitive: s.sensitive, trusted: s.trusted };
-  },
-  async 'policy.trust'(host) {
-    const s = await settings();
-    if (matchHost(host, s.sensitive)) return false;
-    if (!s.trusted.includes(host)) await chrome.storage.local.set({ trusted: [...s.trusted, host] });
+  async 'ui.cancelConfirm'(id) {
+    if (typeof id === 'string') finishConfirm(id, 'deny', 'canceled');
     return true;
   },
+  async 'downloads.watch'(durationMs) {
+    const ms = Math.max(1_000, Math.min(Number(durationMs) || 30_000, 120_000));
+    state.downloadWatchUntil = Math.max(state.downloadWatchUntil, Date.now() + ms);
+    return true;
+  },
+  async 'policy.get'() {
+    const s = await settings();
+    const mergedTrusted = [...new Set([...s.trusted, ...s.sessionTrusted])];
+    return { sensitive: s.sensitive, trusted: mergedTrusted, readOnly: state.readOnly };
+  },
 };
+
+/** 仅由插件自身在用户点击“永久信任此网站”后调用，不暴露为外部 RPC */
+async function trustHost(host) {
+  if (!host) return false;
+  const s = await settings();
+  if (matchHost(host, s.sensitive)) return false;
+  if (!s.trusted.includes(host)) await chrome.storage.local.set({ trusted: [...s.trusted, host] });
+  return true;
+}
+
+/** 仅由插件自身在用户点击“本次会话信任此网站”后调用，关闭浏览器后自动清空 */
+async function trustHostSession(host) {
+  if (!host || !chrome.storage.session) return false;
+  const s = await settings();
+  if (matchHost(host, s.sensitive)) return false;
+  if (!s.sessionTrusted.includes(host)) {
+    await chrome.storage.session.set({ sessionTrusted: [...s.sessionTrusted, host] });
+  }
+  return true;
+}
 
 async function onRpc(data) {
   let msg;
@@ -323,10 +359,33 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   updateBadge();
 });
 
+// 用户把“AI”分组改名（或把普通分组改成“AI”）时，立即同步控制权
+chrome.tabGroups.onUpdated.addListener(async (group) => {
+  const tabs = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
+  const isAi = group.title === GROUP_TITLE;
+  let changed = false;
+  for (const tab of tabs) {
+    if (tab.id === undefined || state.grouping.has(tab.id)) continue;
+    if (isAi && !state.aiTabs.has(tab.id)) {
+      state.aiTabs.add(tab.id);
+      if (state.ready && !state.paused) emit('chrome.tabs.onCreated', [tab]);
+      changed = true;
+    } else if (!isAi && state.aiTabs.has(tab.id)) {
+      state.aiTabs.delete(tab.id);
+      if (state.attached.delete(tab.id)) await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
+      emit('chrome.tabs.onRemoved', [tab.id]);
+      changed = true;
+    }
+  }
+  if (changed) updateBadge();
+});
+
 // ---------------- 下载 ----------------
 
 chrome.downloads.onCreated.addListener((item) => {
-  if (!state.ready || state.paused || Date.now() - state.lastActivity > 15_000) return;
+  const now = Date.now();
+  if (!state.ready || state.paused) return;
+  if (now - state.lastActivity > 15_000 && now > state.downloadWatchUntil) return;
   state.trackedDownloads.add(item.id);
   emit('downloads.created', { id: item.id, url: item.finalUrl || item.url, filename: item.filename, state: item.state });
 });
@@ -378,6 +437,15 @@ async function resume() {
   updateBadge();
 }
 
+async function setReadOnly(flag) {
+  const next = !!flag;
+  if (state.readOnly === next) return;
+  state.readOnly = next;
+  await chrome.storage.local.set({ readOnly: next });
+  emit('extension.modeChanged', { readOnly: next });
+  updateBadge();
+}
+
 // ---------------- 确认弹窗 ----------------
 
 async function confirmAction(req) {
@@ -385,7 +453,7 @@ async function confirmAction(req) {
     await appendAudit({ ...req, answer: `${state.testAutoConfirm}(test)` });
     return state.testAutoConfirm;
   }
-  const id = crypto.randomUUID();
+  const id = typeof req.id === 'string' && req.id ? req.id : crypto.randomUUID();
   const timeoutMs = Math.max(5_000, Math.min(Number(req.timeoutMs) || 45_000, 120_000));
   const answer = await new Promise(async (resolve) => {
     const entry = { req: { ...req, timeoutMs }, resolve, windowId: null, timer: null };
@@ -399,13 +467,19 @@ async function confirmAction(req) {
         height: 460,
         focused: true,
       });
+      if (!pendingConfirms.has(id)) {
+        // 窗口还没建完就已经取消/超时：立刻关掉，避免留下孤儿弹窗
+        chrome.windows.remove(win.id).catch(() => {});
+        return;
+      }
       entry.windowId = win.id;
     } catch (e) {
       finishConfirm(id, 'deny', 'window-failed');
     }
   });
   await appendAudit({ ...req, answer });
-  if (answer === 'trust') await RPC['policy.trust'](req.host);
+  if (answer === 'trust') await trustHost(req.host);
+  else if (answer === 'trust-session') await trustHostSession(req.host);
   return answer;
 }
 
@@ -451,10 +525,18 @@ function updateBadge() {
     text = '停';
     color = '#dc2626';
     title = 'browser-mcp：已暂停（点击图标恢复）';
+  } else if (connected && state.readOnly) {
+    text = '读';
+    color = '#2563eb';
+    title = `browser-mcp：只读模式（仅允许浏览与读取，已连接 ${state.attached.size} 个标签页）`;
   } else if (connected) {
     text = state.attached.size ? String(state.attached.size) : '';
     color = '#7c3aed';
     title = `browser-mcp：已连接，AI 正在控制 ${state.attached.size} 个标签页`;
+  } else if (state.readOnly) {
+    text = '读';
+    color = '#64748b';
+    title = 'browser-mcp：未连接（已开启只读模式）';
   }
   chrome.action.setBadgeText({ text }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});
@@ -478,6 +560,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return {
           connected: state.ws?.readyState === WebSocket.OPEN,
           paused: state.paused,
+          readOnly: state.readOnly,
           port: s.port,
           aiTabs: state.aiTabs.size,
           attached: state.attached.size,
@@ -490,6 +573,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'resume':
         await resume();
         return { ok: true };
+      case 'set-readonly':
+        await setReadOnly(!!msg.readOnly);
+        return { ok: true, readOnly: state.readOnly };
       case 'settings-changed':
         state.ws?.close();
         state.backoff = 1000;
@@ -500,7 +586,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return e ? { req: e.req } : { req: null };
       }
       case 'confirm-answer':
-        finishConfirm(msg.id, ['allow', 'deny', 'trust'].includes(msg.answer) ? msg.answer : 'deny');
+        finishConfirm(msg.id, ['allow', 'deny', 'trust', 'trust-session'].includes(msg.answer) ? msg.answer : 'deny');
         return { ok: true };
       default:
         return { ok: false };

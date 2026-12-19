@@ -1,0 +1,79 @@
+<!doctype html><meta charset="utf-8"><title>Advanced AI Features</title>
+<style>
+  #scrollbox { width: 260px; height: 120px; overflow-y: auto; border: 1px solid #999; padding: 8px; }
+  #scrollbox .item { height: 40px; }
+  #drag-handle { display: inline-block; width: 60px; height: 32px; background: #7c3aed; color: #fff; text-align: center; line-height: 32px; user-select: none; cursor: grab; }
+  #canvas-pad { display: block; width: 200px; height: 80px; background: #e2e8f0; border: 1px solid #64748b; margin-top: 8px; }
+  #rich { border: 1px solid #999; min-height: 28px; padding: 4px; }
+</style>
+
+<h1>Advanced Test Page</h1>
+<p>Reference link: <a href="https://example.com/docs">Official Docs</a></p>
+
+<table>
+  <thead><tr><th>Item</th><th>Price</th></tr></thead>
+  <tbody>
+    <tr><td>Widget A</td><td>100</td></tr>
+    <tr><td>Widget B</td><td>250</td></tr>
+  </tbody>
+</table>
+
+<section>
+  <label>User <input id="u"></label>
+  <label>Role <select id="role"><option value="dev">Developer</option><option value="pm">PM</option></select></label>
+  <label><input type="checkbox" id="agree"> Agree Terms</label>
+  <div id="rich" role="textbox" aria-label="Rich Note" contenteditable="true">Init</div>
+  <button id="submit-batch" type="button">Submit Batch</button>
+  <p id="batch-out">batch:none</p>
+</section>
+
+<div id="scrollbox" role="region" aria-label="Scroll List">
+  <div class="item">Row 1</div><div class="item">Row 2</div><div class="item">Row 3</div>
+  <div class="item">Row 4</div><div class="item">Row 5</div><div class="item">Row 6</div>
+  <div class="item">Row 7</div><div class="item">Row 8</div><div class="item">Row 9</div>
+  <div class="item">Row 10</div><div class="item">Row 11</div><div class="item">Row 12</div>
+</div>
+
+<button id="drag-handle" type="button">Slider</button>
+<p id="drag-out">drag:0</p>
+
+<canvas id="canvas-pad" width="200" height="80"></canvas>
+<p id="canvas-out">canvas:none</p>
+
+<button id="dead-btn" type="button">Dead Button</button>
+<button id="trigger-fail" type="button">Trigger Error</button>
+<button id="delayed-nav" type="button">Delayed URL</button>
+
+<script>
+document.getElementById('submit-batch').onclick = () => {
+  const u = document.getElementById('u').value;
+  const r = document.getElementById('role').value;
+  const a = document.getElementById('agree').checked;
+  const note = document.getElementById('rich').textContent.trim();
+  document.getElementById('batch-out').textContent = `batch:${u}/${r}/${a}/${note}`;
+};
+
+let startX = null;
+const handle = document.getElementById('drag-handle');
+handle.addEventListener('mousedown', (e) => { startX = e.clientX; });
+window.addEventListener('mouseup', (e) => {
+  if (startX !== null) {
+    document.getElementById('drag-out').textContent = 'drag:' + Math.round(e.clientX - startX);
+    startX = null;
+  }
+});
+
+document.getElementById('canvas-pad').addEventListener('click', (e) => {
+  const rect = e.target.getBoundingClientRect();
+  document.getElementById('canvas-out').textContent = `canvas:${Math.round(e.clientX - rect.left)},${Math.round(e.clientY - rect.top)}`;
+});
+
+document.getElementById('trigger-fail').onclick = async () => {
+  console.error('boom from test console');
+  await fetch('/api/fail?token=supersecret123&page=1');
+};
+
+document.getElementById('delayed-nav').onclick = () => {
+  setTimeout(() => { history.pushState({}, '', '/advanced.html?done=1'); }, 400);
+};
+</script>

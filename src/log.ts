@@ -3,32 +3,64 @@ import { join } from 'node:path';
 import { config } from './config.js';
 
 // 重要：stdout 专供 MCP stdio 协议使用，任何日志都不能写到 stdout。
-let logFile: string | undefined;
-try {
-  mkdirSync(config.logDir, { recursive: true });
-  const day = new Date().toISOString().slice(0, 10);
-  logFile = join(config.logDir, `browser-mcp-${day}.log`);
-} catch {
-  logFile = undefined;
+let dirReady = false;
+let stderrBroken = false;
+let writing = false;
+
+// 客户端异常断开时 stderr 管道会关闭；不捕获 error 会触发 uncaughtException → log.error → EPIPE 死循环
+process.stderr.on('error', (err: NodeJS.ErrnoException) => {
+  if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED' || err?.code === 'ECONNRESET') {
+    stderrBroken = true;
+  }
+});
+
+function currentLogFile(): string | undefined {
+  try {
+    if (!dirReady) {
+      mkdirSync(config.logDir, { recursive: true });
+      dirReady = true;
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    return join(config.logDir, `browser-mcp-${day}.log`);
+  } catch {
+    return undefined;
+  }
 }
 
 type Level = 'debug' | 'info' | 'warn' | 'error';
 
 function write(level: Level, msg: string, extra?: unknown) {
-  let line = `${new Date().toISOString()} [${level}] ${msg}`;
-  if (extra !== undefined) {
-    const detail = extra instanceof Error ? extra.stack || extra.message : safeJson(extra);
-    line += ` ${detail}`;
-  }
-  line += '\n';
-  if (logFile) {
-    try {
-      appendFileSync(logFile, line);
-    } catch {
-      /* ignore */
+  if (writing) return;
+  writing = true;
+  try {
+    let line = `${new Date().toISOString()} [${level}] ${msg}`;
+    if (extra !== undefined) {
+      const detail = extra instanceof Error ? extra.stack || extra.message : safeJson(extra);
+      line += ` ${detail}`;
     }
+    line += '\n';
+    const file = currentLogFile();
+    if (file) {
+      try {
+        appendFileSync(file, line);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!stderrBroken && (level !== 'debug' || process.env.BROWSER_MCP_DEBUG === '1')) {
+      if (process.stderr.destroyed || !process.stderr.writable) {
+        stderrBroken = true;
+      } else {
+        try {
+          process.stderr.write(line);
+        } catch {
+          stderrBroken = true;
+        }
+      }
+    }
+  } finally {
+    writing = false;
   }
-  if (level !== 'debug' || process.env.BROWSER_MCP_DEBUG === '1') process.stderr.write(line);
 }
 
 function safeJson(v: unknown): string {

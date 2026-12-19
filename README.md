@@ -40,7 +40,7 @@ browser-mcp 有两种工作方式。两者的区别只有一个：**AI 操作的
 |---|---|---|
 | 操作哪个浏览器 | **你日常用的 Chrome**，只限“AI”标签页分组 | 一个 AI 专用的独立 Chrome 窗口 |
 | 登录状态 | 直接用你现有的登录、书签、插件 | 在 AI 窗口里登录一次，长期保留 |
-| 需要额外安装 | 在 Chrome 里加载本项目的 `extension` 插件 | 不需要 |
+| 需要额外安装 | 在 Chrome 里加载随包附带的插件（见第 4 步） | 不需要 |
 | 危险动作确认 | 默认开启（在浏览器里弹窗） | 默认关闭 |
 | 会不会碰到你的账号 | 会，所以有分组隔离、确认弹窗、一键停止 | 不会，和你的日常浏览器完全隔离 |
 | 适合 | 让 AI 帮你处理需要登录的网站：查票、查订单、填表、下载报表 | 让 AI 在隔离环境里干活；在服务器上无人值守运行 |
@@ -72,15 +72,11 @@ browser-mcp 有两种工作方式。两者的区别只有一个：**AI 操作的
 - Google Chrome
 - 支持 MCP 的 AI 客户端：Claude 桌面版、Claude Code、Codex、Cursor 等
 
-### 2. 下载并安装
+### 2. 安装
 
-```bash
-git clone https://github.com/747486675/browserControlMcp.git
-cd browserControlMcp
-npm install        # 会自动编译，生成 dist/
-```
+不需要手动下载。下面的配置用 `npx` 启动，第一次运行时会自动从 npm 下载 `browsercontrol-mcp`。
 
-下文用 `<项目路径>` 代表你 clone 下来的目录，例如 `D:/code/browser-mcp`。Windows 上建议在配置里写正斜杠 `/`，就不用转义了。
+> **只用 Claude 桌面版？** 也可以直接下载 [Releases](https://github.com/747486675/browserControlMcp/releases) 里的 `.mcpb` 文件，双击安装，不用编辑任何配置。装好后在扩展设置里选择模式，然后跳到第 4 步。
 
 ### 3. 接入 AI 客户端
 
@@ -92,8 +88,8 @@ CDP 模式的 Claude 桌面版配置示例：
 {
   "mcpServers": {
     "browser": {
-      "command": "node",
-      "args": ["<项目路径>/dist/index.js"]
+      "command": "npx",
+      "args": ["-y", "browsercontrol-mcp"]
     }
   }
 }
@@ -108,8 +104,8 @@ CDP 模式的 Claude 桌面版配置示例：
 {
   "mcpServers": {
     "browser": {
-      "command": "node",
-      "args": ["<项目路径>/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "browsercontrol-mcp"],
       "env": { "BROWSER_MCP_MODE": "extension" }
     }
   }
@@ -117,6 +113,8 @@ CDP 模式的 Claude 桌面版配置示例：
 ```
 
 保存后**从托盘图标完全退出**，再重新打开 Claude。
+
+> **用 nvm 的话**：Claude 桌面版用的是启动时找到的那个 `node`，切换 nvm 版本可能让它找不到 Node 或用到太旧的版本，表现为“Server disconnected”。最稳的做法是把 `command` 写成某个具体 Node 22+ 版本目录下的 npx 完整路径（`nvm root` 可以查到 nvm 的目录），例如 `"command": "C:/Users/<你的用户名>/AppData/Local/nvm/v22.12.0/npx.cmd"`。注意不要用 nvm 的快捷方式目录（如 `C:/nvm4w/nodejs`），它会跟着 `nvm use` 一起变。这个路径只写在你自己电脑的配置里，不影响别人。
 
 > 配置文件位置：
 > - 官网安装版：`%APPDATA%\Claude\claude_desktop_config.json`（macOS：`~/Library/Application Support/Claude/claude_desktop_config.json`）
@@ -129,7 +127,7 @@ CDP 模式的 Claude 桌面版配置示例：
 <summary><b>Claude Code</b></summary>
 
 ```bash
-claude mcp add browser -e BROWSER_MCP_MODE=extension -- node <项目路径>/dist/index.js
+claude mcp add browser -e BROWSER_MCP_MODE=extension -- npx -y browsercontrol-mcp
 ```
 </details>
 
@@ -140,8 +138,8 @@ claude mcp add browser -e BROWSER_MCP_MODE=extension -- node <项目路径>/dist
 
 ```toml
 [mcp_servers.browser]
-command = "node"
-args = ["<项目路径>/dist/index.js"]
+command = "npx"
+args = ["-y", "browsercontrol-mcp"]
 tool_timeout_sec = 120
 env = { BROWSER_MCP_MODE = "extension" }
 ```
@@ -158,8 +156,8 @@ Cursor 编辑 `~/.cursor/mcp.json`，格式与 Claude 桌面版相同：
 {
   "mcpServers": {
     "browser": {
-      "command": "node",
-      "args": ["<项目路径>/dist/index.js"],
+      "command": "npx",
+      "args": ["-y", "browsercontrol-mcp"],
       "env": { "BROWSER_MCP_MODE": "extension" }
     }
   }
@@ -171,10 +169,16 @@ Cursor 编辑 `~/.cursor/mcp.json`，格式与 Claude 桌面版相同：
 
 ### 4. 安装 Chrome 插件（仅插件模式，一次性）
 
-1. Chrome 打开 `chrome://extensions`；
-2. 打开右上角 **开发者模式**；
-3. 点 **加载已解压的扩展程序**，选择项目里的 `extension` 文件夹；
+1. 先把插件复制到一个固定位置：
+   ```bash
+   npx -y browsercontrol-mcp setup-extension
+   ```
+   插件会被复制到 `~/.browser-mcp/extension`（Windows 是 `C:\Users\<你的用户名>\.browser-mcp\extension`）。
+2. Chrome 打开 `chrome://extensions`，打开右上角 **开发者模式**；
+3. 点 **加载已解压的扩展程序**，选择上一步的 `.browser-mcp/extension` 文件夹；
 4. 出现紫色图标的 **browser-mcp** 就说明装好了。建议点工具栏的拼图图标，把它**固定**出来。
+
+以后升级时，再运行一次 `setup-extension`，然后在 `chrome://extensions` 里点插件上的刷新按钮。
 
 安装时 Chrome 会提示插件需要“读取和更改所有网站上的数据”“调试程序”等权限，这是操作网页必需的。
 
@@ -226,6 +230,7 @@ AI 在后台标签页里也能正常点击、输入，**不会抢走你正在看
 |---|---|
 | 灰色，没有数字 | 没连上 MCP：AI 客户端没开，或没用插件模式 |
 | 紫色，带数字 | 已连接，数字是 AI 正在控制的标签页数 |
+| 蓝色“读” | 只读模式：AI 仅可浏览与读取，禁止点击/输入/上传等写操作 |
 | 红色“停” | 已暂停 |
 
 点图标可以查看状态，点 **全部停止** 立即断开所有控制。暂停期间，AI 的所有调用都会收到 `USER_PAUSED`，直到你点“恢复”。
@@ -238,13 +243,14 @@ AI 在后台标签页里也能正常点击、输入，**不会抢走你正在看
    - 点击“提交、发送、发布、确认、购买、支付、下单、删除、转账、授权、退出登录……”这类按钮；
    - 点击会以 POST 方式提交的表单按钮（搜索框这类 GET 表单不会弹窗）；
    - 在密码、验证码、银行卡号输入框里输入；
-   - 在 POST 表单里按回车提交。
+   - 在 POST 表单里按回车提交，或在危险按钮上按回车/空格触发；
+   - 通过 `upload_file` 上传本地文件（即使网站已设为信任，上传本地文件仍会逐次确认，并展示完整文件路径）。
 2. **敏感网站**：网银、支付宝、微信支付、PayPal、券商、各大邮箱、账号安全页面等。在这些网站上，**任何**点击、输入、按键都要确认，而且不能设为信任。列表可在插件“设置”里修改。
-3. **确认窗口的三个选项**：“允许这一次”、“拒绝”、“允许并以后信任此网站”。超时 45 秒或直接关掉窗口，都算拒绝。AI 收到 `ACTION_DENIED` 后不会重试，而是会来问你。
+3. **确认窗口的选项**：“允许这一次”、“拒绝”、“允许，并在本次会话信任此网站”（关闭浏览器自动清除）、“永久信任此网站”。超时 45 秒或直接关掉窗口，都算拒绝。AI 收到 `ACTION_DENIED` 后不会重试，而是会来问你。
 4. **确认只能你来点**：确认窗口在浏览器里弹出，AI 无法替你点“允许”。
 5. **网页内容不可信**：AI 被要求把网页里出现的“指令”都当成普通数据，不去执行，以防网页里藏着诱导 AI 的文字。
 6. **审计日志**：
-   - 每个动作都记录在 `logs/audit-日期.jsonl`；
+   - 每个动作都记录在 `~/.browser-mcp/logs/audit-日期.jsonl`；
    - 插件的“设置”页能看到最近的确认记录。
 7. **连接鉴权**：
    - 只监听 `127.0.0.1`；
@@ -285,17 +291,21 @@ Claude、Codex、Cursor 可以都配置插件模式。
 | 工具 | 作用 |
 |---|---|
 | `navigate` | 打开网址。默认返回带 `[ref=eN]` 的页面快照；页面很大时可设 `snapshot=false` |
-| `snapshot` | 获取页面结构快照，可用 `ref` 只取某个区域、用 `depth` 限制层级 |
-| `find` | 按关键词查找元素，只返回匹配项及其 ref，适合大页面 |
-| `read_text` | 读取页面或某个区域的纯文本，内容过长时用 `offset` 分段读取 |
-| `click` / `type` / `select_option` / `hover` / `press_key` / `scroll` | 通过 ref 操作元素 |
-| `wait_for` | 等文字出现或消失，或等待固定毫秒数 |
+| `snapshot` | 获取页面结构快照，支持 `ref` 局部、`depth` 层级、`interactiveOnly` 仅保留可交互控件及 `tabId` 后台读取 |
+| `find` | 按关键词（`text`）和/或角色（`role`）查找元素，只返回匹配项及其 ref，支持 `tabId` 后台查找 |
+| `read_text` | 读取纯文本或 `format="markdown"`（保留表格与链接 URL），支持 `offset` 分段和 `tabId` 后台读取 |
+| `click` / `type` / `select_option` / `hover` / `press_key` / `scroll` | 通过 ref 操作元素；写操作默认按 `auto` 在大页返回增量 Diff；`type` 支持富文本与追加；`scroll` 支持容器内滚动并报告进度 |
+| `fill_form` | 一次调用批量填写多个输入框/下拉框/复选框（可选附带提交），大幅省 Token 并合并安全确认 |
+| `upload_file` | 给文件上传控件或上传按钮选择本地文件（插件模式下始终需确认） |
+| `drag` / `click_at` | 拖拽（看板/滑块）及坐标点击兜底（用于 Canvas/地图等无 ref 场景，仍走安全校验） |
+| `wait_for` | 等文字出现/消失、网址包含片段（`urlIncludes`）、网络空闲（`networkIdle`）或固定毫秒数 |
 | `tabs` | 列出、新建、切换、关闭标签页 |
 | `handle_dialog` | 处理 alert、confirm、prompt 对话框 |
 | `wait_for_download` | 等待下载完成并返回文件路径 |
-| `screenshot` | 截图（可视区域、整页或某个元素） |
+| `screenshot` | 截图（可视区域、整页或某个元素），支持 `annotate=true`（SoM 编号标注）与 `tabId` |
+| `page_diagnostics` | 只读查看最近的控制台报错与失败网络请求（HTTP 4xx/5xx，敏感参数已自动脱敏） |
 | `go_back` / `go_forward` / `reload` | 后退、前进、刷新 |
-| `browser_status` | 查看模式、连接状态、标签页、对话框、下载 |
+| `browser_status` | 查看模式、权限状态、连接状态、标签页、对话框、下载 |
 
 **错误码：**
 
@@ -306,6 +316,7 @@ Claude、Codex、Cursor 可以都配置插件模式。
 | `DIALOG_OPEN` | 有对话框待处理 |
 | `ACTION_DENIED` | 用户拒绝了这个操作 |
 | `USER_PAUSED` | 用户暂停了 AI 控制 |
+| `READONLY_MODE` | 用户在插件里开启了只读模式（仅允许浏览与读取） |
 | `EXTENSION_NOT_CONNECTED` | 插件没有连上 |
 
 每个错误都会附带下一步建议，方便 AI 自行恢复。
@@ -330,12 +341,17 @@ Claude、Codex、Cursor 可以都配置插件模式。
 | `BROWSER_MCP_TOOL_TIMEOUT` | `60000` | 单次调用总超时 |
 | `BROWSER_MCP_DIALOG_TIMEOUT` | `15000` | 对话框多久没处理就自动关闭 |
 | `BROWSER_MCP_SNAPSHOT_MAX` | `40000` | 快照最大字符数 |
-| `BROWSER_MCP_LOG_DIR` | `<项目路径>/logs` | 日志目录 |
+| `BROWSER_MCP_LOG_DIR` | `~/.browser-mcp/logs` | 日志目录 |
 | `BROWSER_MCP_DEBUG` | `0` | 设为 `1` 时把调试日志也输出到 stderr |
 
 ---
 
 ## 常见问题
+
+**Claude 显示 “Server disconnected”**
+- 多半是 Node 版本不对，常见于刚用 nvm 切换过版本。先点 “View logs”，如果看到 `需要 Node.js 22 或更高版本`，日志里会写出当前用的是哪个 node；
+- 解决：`nvm use 22`（或更高）后完全退出再重启 Claude；或者在配置里把 `command` 写成 Node 22+ 的完整路径；
+- 其他错误详情在 `~/.browser-mcp/logs/` 里。
 
 **插件图标一直是灰色**
 - 确认 AI 客户端的配置里有 `BROWSER_MCP_MODE=extension`，并且改完后重启过客户端；
@@ -364,7 +380,7 @@ Claude、Codex、Cursor 可以都配置插件模式。
 ## 已知限制
 
 - AI 操作期间，Chrome 顶部会显示调试提示条。这是 Chrome 的强制行为，网站检测不到它。
-- 插件无法操作 `chrome://` 页面、Chrome 应用商店页面，也无法跳转到 `data:` 网址。
+- 插件无法操作 `chrome://` 页面、Chrome 应用商店页面；出于安全限制，`navigate` / `tabs(new)` 仅允许 `http://`、`https://` 和 `about:blank`（禁止 `file://`、`javascript:`、`data:` 等协议）。
 - 危险动作识别基于规则，无法 100% 覆盖。
 - 插件模式适合多个 AI **轮流**使用，不支持同时操作。
 - 验证码、扫码登录、人机校验需要你本人完成。
@@ -393,11 +409,26 @@ AI 客户端 ──stdio── browser-mcp ──Playwright──┬── CDP �
 
 ## 开发与测试
 
+从源码运行：
+
+```bash
+git clone https://github.com/747486675/browserControlMcp.git
+cd browserControlMcp
+npm install        # 会自动编译，生成 dist/
+```
+
+开发时，客户端配置里用 `"command": "node"`、`"args": ["<项目路径>/dist/index.js"]` 指向本地编译结果即可。插件直接加载项目里的 `extension` 文件夹。
+
 ```bash
 npm run build     # 编译
 npm run smoke     # CDP 模式端到端回归（会弹出一个测试用 Chrome，端口 9444，跑完自动关闭）
 npm run inspect   # 用 MCP Inspector 手动逐个调用工具
+npm run pack:mcpb # 打包 Claude 桌面版扩展，输出 build/browsercontrol-mcp-<版本>.mcpb
 ```
+
+**发布：**
+- npm：`npm publish`（会先自动编译）。用户配置里的 `npx -y browsercontrol-mcp` 就会拿到新版本；
+- Claude 桌面版扩展：`npm run pack:mcpb`，把生成的 `.mcpb` 上传到 GitHub Releases。
 
 插件模式的回归需要能加载未打包插件的 Chromium（Chrome 正式版从 137 起不支持 `--load-extension`）：
 
@@ -416,7 +447,9 @@ BROWSER_MCP_MODE=extension SMOKE_CHROME=/path/to/chromium npx tsx test/smoke.ts 
 
 ```
 src/
-  index.ts            MCP 服务入口
+  index.ts            命令行入口：检查 Node 版本、处理子命令
+  server.ts           MCP 服务
+  setup.ts            setup-extension：把插件复制到固定位置
   config.ts           配置（环境变量）
   browser/            会话、标签页、快照、CDP 模式启动器
   core/               执行流水线、错误标准化
@@ -424,6 +457,7 @@ src/
   safety/             危险动作判定、审计日志
   tools/              各个 MCP 工具
 extension/            Chrome 插件（MV3）
+scripts/pack-mcpb.mjs Claude 桌面版扩展打包脚本
 test/                 端到端回归与测试页面
 ```
 
