@@ -13,6 +13,31 @@ function num(name: string, def: number): number {
   return Number.isFinite(n) ? n : def;
 }
 
+/** 拆分命令行参数字符串，支持单/双引号包裹含空格的参数（如 --profile-directory="Profile 1"） */
+export function splitArgs(raw: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 /** 按平台查找本机 Chrome 可执行文件；找不到返回 undefined。 */
 export function findChrome(): string | undefined {
   const candidates: string[] = [];
@@ -50,8 +75,8 @@ export const config = {
   downloadDir: env.BROWSER_MCP_DOWNLOADS || join(userDataDir, 'downloads'),
   /** 仅用于测试/服务器环境；日常使用保持有界面 */
   headless: env.BROWSER_MCP_HEADLESS === '1',
-  /** 追加的 Chrome 启动参数（空格分隔） */
-  extraArgs: (env.BROWSER_MCP_ARGS || '').split(' ').filter(Boolean),
+  /** 追加的 Chrome 启动参数（支持引号包裹含空格的参数） */
+  extraArgs: splitArgs(env.BROWSER_MCP_ARGS || ''),
 
   /** 等待浏览器调试端口就绪的最长时间 */
   launchTimeout: num('BROWSER_MCP_LAUNCH_TIMEOUT', 20_000),
@@ -87,6 +112,10 @@ export const config = {
   extConnectTimeout: num('BROWSER_MCP_EXT_CONNECT_TIMEOUT', 20_000),
   /** 等待多久插件还没连上就尝试唤醒 */
   extWakeAfterMs: num('BROWSER_MCP_EXT_WAKE_AFTER', 3_000),
+  /** 插件模式下装有扩展的 Chrome 用户目录名（如 Default / Profile 1）；不设则自动探测 */
+  extProfile: env.BROWSER_MCP_EXT_PROFILE?.trim() || undefined,
+  /** 设为 1 时禁用自动打开 /wake 页面唤醒插件 */
+  extNoWake: env.BROWSER_MCP_NO_WAKE === '1',
 
   // ---------------- 安全 ----------------
   /** 危险动作确认：插件模式默认开启，CDP 模式默认关闭（无处弹窗） */

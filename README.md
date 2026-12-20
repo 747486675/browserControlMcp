@@ -329,6 +329,8 @@ Claude、Codex、Cursor 可以都配置插件模式。
 |---|---|---|
 | `BROWSER_MCP_MODE` | `cdp` | 工作模式：`extension` 为插件模式，`cdp` 或不写为 CDP 模式 |
 | `BROWSER_MCP_EXT_PORT` | `9230` | 插件模式的本机端口（插件“设置”里要一致） |
+| `BROWSER_MCP_EXT_PROFILE` | 自动探测 | 多 Chrome 用户时，手动指定装有插件的 Profile 目录名（如 `Default`、`Profile 1`，可在 `chrome://version` 查看）；不填会自动扫描已启用本插件的目录 |
+| `BROWSER_MCP_NO_WAKE` | `0` | 设为 `1` 时禁用自动打开 `/wake` 页面唤醒插件（装插件的 Chrome 常驻打开时可启用） |
 | `BROWSER_MCP_SAFETY` | 插件模式开启 | 设为 `off` 关闭危险动作确认（不建议） |
 | `BROWSER_MCP_CONFIRM_TIMEOUT` | `45000` | 等你确认的最长时间（毫秒） |
 | `BROWSER_MCP_PORT` | `9222` | CDP 模式的调试端口 |
@@ -352,6 +354,10 @@ Claude、Codex、Cursor 可以都配置插件模式。
 - 多半是 Node 版本不对，常见于刚用 nvm 切换过版本。先点 “View logs”，如果看到 `需要 Node.js 22 或更高版本`，日志里会写出当前用的是哪个 node；
 - 解决：`nvm use 22`（或更高）后完全退出再重启 Claude；或者在配置里把 `command` 写成 Node 22+ 的完整路径；
 - 其他错误详情在 `~/.browser-mcp/logs/` 里。
+
+**多 Chrome 用户下，唤醒页开到了没装插件的另一个窗口**
+- `browser-mcp` 唤醒插件时会自动扫描本机 Chrome 用户目录，优先定位已启用本插件的 Profile（如 `Default`、`Profile 1`），不会再误开到其他用户窗口；
+- 如果多个用户都装了插件或 Chrome 数据目录不在默认位置，可设 `BROWSER_MCP_EXT_PROFILE`（目录名在装插件的 Chrome 中打开 `chrome://version` 查看“个人资料路径”末级目录）；如果装插件的 Chrome 常驻开启，也可设 `BROWSER_MCP_NO_WAKE=1` 关闭主动唤醒。
 
 **插件图标一直是灰色**
 - 确认 AI 客户端的配置里有 `BROWSER_MCP_MODE=extension`，并且改完后重启过客户端；

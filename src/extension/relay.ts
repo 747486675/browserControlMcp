@@ -8,9 +8,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import { dirname } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { config } from '../config.js';
 import { ToolError } from '../core/errors.js';
@@ -403,15 +404,23 @@ export class RelayServer extends EventEmitter<RelayEvents> {
   /** 用 chrome.exe 打开本机唤醒页，唤醒可能在休眠中的插件后台（Chrome 没开时也会顺带启动 Chrome） */
   wakeExtension() {
     const exe = config.chromePath;
-    if (!exe || process.env.BROWSER_MCP_NO_WAKE === '1') return;
+    if (!exe || config.extNoWake || process.env.BROWSER_MCP_NO_WAKE === '1') return;
     const url = `http://127.0.0.1:${this.port}/wake`;
-    log.info(`尝试唤醒插件：${exe} ${url}`);
+    const hasProfileArg = config.extraArgs.some((a) => a === '--profile-directory' || a.startsWith('--profile-directory='));
+    const hasCustomUserData = config.extraArgs.some((a) => a === '--user-data-dir' || a.startsWith('--user-data-dir='));
+    let profileDir = config.extProfile;
+    if (!profileDir && !hasProfileArg && !hasCustomUserData) {
+      profileDir = findExtensionProfile();
+      if (profileDir) log.info(`自动识别到已安装插件的 Chrome 用户目录：${profileDir}`);
+    }
     try {
       const args = [
         ...(process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox'] : []),
+        ...(profileDir && !hasProfileArg ? [`--profile-directory=${profileDir}`] : []),
         ...config.extraArgs,
         url,
       ];
+      log.info(`尝试唤醒插件：${exe} ${args.join(' ')}`);
       spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false }).unref();
     } catch (e) {
       log.warn('唤醒插件失败', e);
@@ -526,12 +535,97 @@ const WAKE_PAGE = `<!doctype html><meta charset="utf-8"><title>browser-mcp</titl
 <script>
 try {
   chrome.runtime.sendMessage('${EXTENSION_ID}', { type: 'wake' }, () => {
-    document.getElementById('s').textContent = chrome.runtime.lastError ? '未检测到插件，请确认已安装并启用 browser-mcp 插件。' : '已唤醒。';
+    document.getElementById('s').textContent = chrome.runtime.lastError
+      ? '当前 Chrome 用户下未检测到插件。如插件装在另一个 Chrome 用户里，请确认该用户已启用插件，或设置 BROWSER_MCP_EXT_PROFILE（chrome://version 中查看用户目录名）/ BROWSER_MCP_NO_WAKE=1。'
+      : '已唤醒。';
   });
 } catch (e) {
   document.getElementById('s').textContent = '未检测到插件，请确认已安装并启用 browser-mcp 插件。';
 }
 </script>`;
+
+// ---------------- 自动定位装有插件的 Chrome 用户目录 ----------------
+
+function defaultChromeUserDataDirs(): string[] {
+  if (process.platform === 'win32') {
+    const local = process.env.LOCALAPPDATA;
+    return local ? [join(local, 'Google', 'Chrome', 'User Data')] : [];
+  }
+  if (process.platform === 'darwin') {
+    return [join(homedir(), 'Library', 'Application Support', 'Google', 'Chrome')];
+  }
+  const base = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return [join(base, 'google-chrome'), join(base, 'chromium')];
+}
+
+function readJsonSafe(file: string): any {
+  try {
+    if (!existsSync(file)) return null;
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 扫描 Chrome 用户数据目录，找出启用了本插件的 Profile 目录名（如 Default / Profile 1）。
+ * 用于多用户 Chrome 下精准唤醒装有插件的窗口，避免把 /wake 页打开到用户正在使用的其他 Chrome 用户窗口里。
+ */
+export function findExtensionProfile(
+  extensionId = EXTENSION_ID,
+  userDataDirs: string[] = defaultChromeUserDataDirs(),
+): string | undefined {
+  for (const userDataDir of userDataDirs) {
+    if (!existsSync(userDataDir)) continue;
+    const localState = readJsonSafe(join(userDataDir, 'Local State'));
+    const infoCache = localState?.profile?.info_cache;
+    const candidates = new Set<string>();
+    if (infoCache && typeof infoCache === 'object') {
+      for (const k of Object.keys(infoCache)) candidates.add(k);
+    }
+    try {
+      for (const entry of readdirSync(userDataDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && (entry.name === 'Default' || /^Profile \d+$/.test(entry.name))) {
+          candidates.add(entry.name);
+        }
+      }
+    } catch {
+      continue;
+    }
+
+    const enabledMatches: string[] = [];
+    for (const dirName of candidates) {
+      const dirPath = join(userDataDir, dirName);
+      // Windows/macOS 上扩展配置主要在 Secure Preferences，Linux 上可能在 Preferences
+      let extEntry: { state?: number } | undefined;
+      for (const fname of ['Secure Preferences', 'Preferences']) {
+        const data = readJsonSafe(join(dirPath, fname));
+        const found = data?.extensions?.settings?.[extensionId];
+        if (found && typeof found === 'object') {
+          extEntry = found;
+          break;
+        }
+      }
+      if (extEntry && extEntry.state !== 0) {
+        enabledMatches.push(dirName);
+      }
+    }
+
+    if (enabledMatches.length === 1) return enabledMatches[0];
+    if (enabledMatches.length > 1) {
+      const lastActive: string[] = Array.isArray(localState?.profile?.last_active_profiles) ? localState.profile.last_active_profiles : [];
+      const preferred =
+        lastActive.find((p) => enabledMatches.includes(p)) ||
+        (typeof localState?.profile?.last_used === 'string' && enabledMatches.includes(localState.profile.last_used)
+          ? localState.profile.last_used
+          : undefined) ||
+        (enabledMatches.includes('Default') ? 'Default' : enabledMatches[0]);
+      log.info(`检测到多个 Chrome 用户安装了本插件（${enabledMatches.join(', ')}），默认选择 ${preferred}；如需固定请设置 BROWSER_MCP_EXT_PROFILE`);
+      return preferred;
+    }
+  }
+  return undefined;
+}
 
 // ---------------- 实例间交接 ----------------
 
