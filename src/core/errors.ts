@@ -122,5 +122,19 @@ export function normalizeError(err: unknown): ToolError {
   if (/Element is not attached|element is detached|Node is detached/i.test(msg)) {
     return new ToolError('REF_STALE', firstLine(msg), { beforeDispatch: true, cause: err });
   }
+  if (/Element is not a <select> element/i.test(msg)) {
+    return new ToolError('ELEMENT_NOT_INTERACTABLE', firstLine(msg), {
+      hint: '目标不是原生 <select> 下拉框；请先 click 展开该下拉框，再点击弹出的选项。',
+      beforeDispatch: true,
+      cause: err,
+    });
+  }
+  if (/Element is not an <input>, <textarea> or \[contenteditable\] element|Element is not editable/i.test(msg)) {
+    return new ToolError('ELEMENT_NOT_INTERACTABLE', firstLine(msg), {
+      hint: '目标元素不可直接输入文字；请检查 ref 是否指向了外层容器，或先 click 聚焦后再试。',
+      beforeDispatch: true,
+      cause: err,
+    });
+  }
   return new ToolError('UNKNOWN', firstLine(msg), { cause: err });
 }

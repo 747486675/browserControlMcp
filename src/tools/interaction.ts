@@ -7,7 +7,7 @@ import { resolveRef } from '../browser/snapshot.js';
 import type { Tab } from '../browser/tabs.js';
 import { ToolError } from '../core/errors.js';
 import { run } from '../core/executor.js';
-import { guard, guardBatchForm } from '../safety/policy.js';
+import { guard, guardBatchForm, type ElementMeta } from '../safety/policy.js';
 import { defineTool } from './types.js';
 
 const refArg = z.string().describe('目标元素的 ref（来自 snapshot，如 e12）');
@@ -17,13 +17,20 @@ const snapshotArg = z
   .optional()
   .describe('操作后返回的快照模式：auto（默认，大页小变更返回增量 Diff）、full 完整、diff 强制增量、none 不附带');
 
-async function fillText(tab: Tab, loc: Locator, text: string, opts: { clear: boolean; slowly: boolean }): Promise<void> {
-  const isCustomEditable = await loc
-    .evaluate((el) => {
-      const tag = el.tagName.toLowerCase();
-      return (el as HTMLElement).isContentEditable || (tag !== 'input' && tag !== 'textarea');
-    }, undefined, { timeout: 2_000 })
-    .catch(() => false);
+async function fillText(
+  tab: Tab,
+  loc: Locator,
+  text: string,
+  opts: { clear: boolean; slowly: boolean; meta?: ElementMeta | null },
+): Promise<void> {
+  const isCustomEditable = opts.meta
+    ? opts.meta.isContentEditable || (opts.meta.tag !== 'input' && opts.meta.tag !== 'textarea')
+    : await loc
+        .evaluate((el) => {
+          const tag = el.tagName.toLowerCase();
+          return (el as HTMLElement).isContentEditable || (tag !== 'input' && tag !== 'textarea');
+        }, undefined, { timeout: 2_000 })
+        .catch(() => false);
 
   if (!isCustomEditable && opts.clear) {
     if (opts.slowly) {
@@ -75,6 +82,49 @@ async function fillText(tab: Tab, loc: Locator, text: string, opts: { clear: boo
   }
 }
 
+/** 同时兼容原生 <select> 与现代 UI 库自定义下拉框（role="combobox" / role="listbox"） */
+async function selectDropdownOption(
+  tab: Tab,
+  loc: Locator,
+  values: string[],
+  meta?: ElementMeta | null,
+): Promise<string[]> {
+  const isNativeSelect = meta ? meta.tag === 'select' : await loc.evaluate((el) => el.tagName.toLowerCase() === 'select', undefined, { timeout: 2_000 }).catch(() => true);
+  if (isNativeSelect) {
+    return loc.selectOption(values, { timeout: config.actionTimeout });
+  }
+  // 非原生 <select>：先点击展开，再匹配可见的 [role="option"] / [role="menuitem"]
+  await loc.click({ timeout: config.actionTimeout });
+  const chosen: string[] = [];
+  const optionPool = tab.page.locator('[role="option"], [role="menuitem"]').filter({ visible: true });
+  for (const val of values) {
+    const exact = optionPool.getByText(val, { exact: true }).first();
+    const fuzzy = optionPool.getByText(val).first();
+    let target: Locator | null = null;
+    try {
+      await exact.waitFor({ state: 'visible', timeout: 1_200 });
+      target = exact;
+    } catch {
+      try {
+        await fuzzy.waitFor({ state: 'visible', timeout: 800 });
+        target = fuzzy;
+      } catch {
+        target = null;
+      }
+    }
+    if (!target) {
+      throw new ToolError(
+        'ELEMENT_NOT_INTERACTABLE',
+        `目标不是原生 <select>，已点击展开下拉框，但未找到匹配「${val}」的选项`,
+        { hint: '请直接从下方最新可交互快照里 click 对应选项的 ref。' },
+      );
+    }
+    await target.click({ timeout: config.actionTimeout });
+    chosen.push(val);
+  }
+  return chosen;
+}
+
 export const click = defineTool({
   name: 'click',
   description: '点击元素。会自动滚动到可见并等待元素可点击。默认按 auto 模式返回点击后的页面快照（大页小变更自动返回增量 Diff）和事件。',
@@ -118,10 +168,10 @@ export const type = defineTool({
   destructive: true,
   handler: ({ ref, element, text, clear, submit, slowly, snapshot }) =>
     run(
-      { name: `type ${ref}`, snapshotAfter: snapshot ?? 'auto' },
+      { name: `type ${ref}`, settle: submit ? true : 'fast', snapshotAfter: snapshot ?? 'auto' },
       async ({ tab, signal, withPausedTimeout }) => {
         const loc = await resolveRef(tab, ref);
-        const { isSecret } = await guard({
+        const { isSecret, meta } = await guard({
           action: 'type',
           tab,
           locator: loc,
@@ -132,7 +182,7 @@ export const type = defineTool({
           withPausedTimeout,
         });
         if (signal.aborted) throw signal.reason;
-        await fillText(tab, loc, text, { clear: clear !== false, slowly: !!slowly });
+        await fillText(tab, loc, text, { clear: clear !== false, slowly: !!slowly, meta });
         if (submit) await loc.press('Enter', { timeout: config.actionTimeout });
         const shown = isSecret
           ? '•'.repeat(Math.min(text.length, 8)) || '(空)'
@@ -165,7 +215,7 @@ export const fillForm = defineTool({
   destructive: true,
   handler: ({ fields, submitRef, snapshot }) =>
     run(
-      { name: `fill_form (${fields.length})`, snapshotAfter: snapshot ?? 'auto' },
+      { name: `fill_form (${fields.length})`, settle: submitRef ? true : 'fast', snapshotAfter: snapshot ?? 'auto' },
       async ({ tab, signal, withPausedTimeout }) => {
         const resolved = await Promise.all(
           fields.map(async (f) => ({
@@ -176,7 +226,7 @@ export const fillForm = defineTool({
         );
         const submitLocator = submitRef ? await resolveRef(tab, submitRef) : undefined;
 
-        const { secretFlags } = await guardBatchForm({
+        const { secretFlags, metas } = await guardBatchForm({
           tab,
           fields: resolved.map((f) => ({
             ref: f.ref,
@@ -194,6 +244,7 @@ export const fillForm = defineTool({
         for (let i = 0; i < resolved.length; i++) {
           if (signal.aborted) throw signal.reason;
           const f = resolved[i];
+          const meta = metas[i];
           try {
             let kind = f.kind ?? 'auto';
             if (kind === 'auto') {
@@ -201,28 +252,24 @@ export const fillForm = defineTool({
                 kind = 'check';
               } else if (Array.isArray(f.value)) {
                 kind = 'select';
-              } else {
-                const tagInfo = await f.locator
-                  .evaluate((el) => ({
-                    tag: el.tagName.toLowerCase(),
-                    type: (el.getAttribute('type') || '').toLowerCase(),
-                  }), undefined, { timeout: 2_000 })
-                  .catch(() => ({ tag: 'input', type: 'text' }));
-                if (tagInfo.tag === 'select') kind = 'select';
-                else if (tagInfo.tag === 'input' && (tagInfo.type === 'checkbox' || tagInfo.type === 'radio')) kind = 'check';
+              } else if (meta) {
+                if (meta.tag === 'select' || meta.role === 'combobox') kind = 'select';
+                else if (meta.tag === 'input' && (meta.type === 'checkbox' || meta.type === 'radio')) kind = 'check';
                 else kind = 'text';
+              } else {
+                kind = 'text';
               }
             }
 
             if (kind === 'select') {
               const vals = Array.isArray(f.value) ? f.value : [String(f.value)];
-              await f.locator.selectOption(vals, { timeout: config.actionTimeout });
+              await selectDropdownOption(tab, f.locator, vals, meta);
             } else if (kind === 'check') {
               const want = typeof f.value === 'boolean' ? f.value : f.value !== 'false' && f.value !== '0' && f.value !== '';
               if (want) await f.locator.check({ timeout: config.actionTimeout });
               else await f.locator.uncheck({ timeout: config.actionTimeout });
             } else {
-              await fillText(tab, f.locator, String(f.value), { clear: f.clear !== false, slowly: kind === 'slowly' });
+              await fillText(tab, f.locator, String(f.value), { clear: f.clear !== false, slowly: kind === 'slowly', meta });
             }
             const shown = secretFlags[i] ? '••••' : f.displayValue.slice(0, 30);
             done.push(`${f.ref}=${shown}`);
@@ -268,7 +315,7 @@ export const pressKey = defineTool({
 
 export const selectOption = defineTool({
   name: 'select_option',
-  description: '在下拉框（<select>）中选择选项，可按选项的值或文字选择。',
+  description: '在下拉框中选择选项。原生 <select> 可按 value 或显示文字选择；现代前端自定义下拉框（role="combobox"）会自动点击展开并按选项文字点击。',
   schema: {
     ref: refArg,
     element: elementArg,
@@ -278,12 +325,20 @@ export const selectOption = defineTool({
   destructive: true,
   handler: ({ ref, element, values, snapshot }) =>
     run(
-      { name: `select ${ref}`, snapshotAfter: snapshot ?? 'auto', trackStuckKey: `select:${ref}:${values.join(',')}` },
+      { name: `select ${ref}`, settle: 'fast', snapshotAfter: snapshot ?? 'auto', trackStuckKey: `select:${ref}:${values.join(',')}` },
       async ({ tab, signal, withPausedTimeout }) => {
         const loc = await resolveRef(tab, ref);
-        await guard({ action: 'select_option', tab, locator: loc, elementDesc: element, value: values.join(', '), signal, withPausedTimeout });
+        const { meta } = await guard({
+          action: 'select_option',
+          tab,
+          locator: loc,
+          elementDesc: element,
+          value: values.join(', '),
+          signal,
+          withPausedTimeout,
+        });
         if (signal.aborted) throw signal.reason;
-        const chosen = await loc.selectOption(values, { timeout: config.actionTimeout });
+        const chosen = await selectDropdownOption(tab, loc, values, meta);
         return { text: `已选择 ${chosen.join(', ')}` };
       },
     ),
@@ -302,7 +357,7 @@ export const uploadFile = defineTool({
   destructive: true,
   handler: ({ ref, element, paths, snapshot }) =>
     run(
-      { name: `upload ${ref}`, snapshotAfter: snapshot ?? 'auto' },
+      { name: `upload ${ref}`, settle: 'fast', snapshotAfter: snapshot ?? 'auto' },
       async ({ tab, signal, withPausedTimeout }) => {
         const resolved = paths.map((p) => resolve(p.trim()));
         for (const p of resolved) {
@@ -314,7 +369,7 @@ export const uploadFile = defineTool({
           }
         }
         const loc = await resolveRef(tab, ref);
-        await guard({
+        const { meta } = await guard({
           action: 'upload_file',
           tab,
           locator: loc,
@@ -325,9 +380,11 @@ export const uploadFile = defineTool({
         });
         if (signal.aborted) throw signal.reason;
 
-        const isFileInput = await loc
-          .evaluate((el) => el.tagName.toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file', undefined, { timeout: 2_000 })
-          .catch(() => false);
+        const isFileInput = meta
+          ? meta.tag === 'input' && meta.type === 'file'
+          : await loc
+              .evaluate((el) => el.tagName.toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'file', undefined, { timeout: 2_000 })
+              .catch(() => false);
         if (signal.aborted) throw signal.reason;
 
         if (isFileInput) {
@@ -419,6 +476,16 @@ export const clickAt = defineTool({
     run(
       { name: `click_at (${Math.round(x)},${Math.round(y)})`, snapshotAfter: snapshot ?? 'auto', trackStuckKey: `click_at:${Math.round(x)},${Math.round(y)}` },
       async ({ tab, signal, withPausedTimeout }) => {
+        const [vw, vh] = await tab.page
+          .evaluate(() => [window.innerWidth, window.innerHeight] as [number, number])
+          .catch(() => [Infinity, Infinity] as [number, number]);
+        if (x > vw || y > vh) {
+          throw new ToolError(
+            'INVALID_ARGUMENT',
+            `坐标 (${Math.round(x)}, ${Math.round(y)}) 超出当前视口范围 (${vw}x${vh})`,
+            { hint: '请先滚动页面，或参照 screenshot 返回的 1:1 CSS 像素尺寸重新定位坐标。', beforeDispatch: true },
+          );
+        }
         await guard({
           action: 'click_at',
           tab,
@@ -448,7 +515,7 @@ export const hover = defineTool({
   destructive: false,
   idempotent: true,
   handler: ({ ref, snapshot }) =>
-    run({ name: `hover ${ref}`, snapshotAfter: snapshot ?? 'auto' }, async ({ tab }) => {
+    run({ name: `hover ${ref}`, settle: 'fast', snapshotAfter: snapshot ?? 'auto' }, async ({ tab }) => {
       const loc = await resolveRef(tab, ref);
       await loc.hover({ timeout: config.actionTimeout });
       return { text: `已悬停 ${ref}` };
@@ -471,6 +538,7 @@ export const scroll = defineTool({
     run(
       {
         name: 'scroll',
+        settle: 'fast',
         snapshotAfter: snapshot ?? 'auto',
         trackStuckKey: `scroll:${ref ?? 'page'}:${direction ?? 'into_view'}`,
       },
@@ -594,8 +662,8 @@ export const waitFor = defineTool({
       }
       if (ms) await tab.page.waitForTimeout(ms);
       if (urlIncludes) await tab.page.waitForURL((u) => u.toString().includes(urlIncludes), { timeout: t });
-      if (text) await tab.page.getByText(text).first().waitFor({ state: 'visible', timeout: t });
-      if (textGone) await tab.page.getByText(textGone).first().waitFor({ state: 'hidden', timeout: t });
+      if (text) await tab.page.getByText(text).filter({ visible: true }).first().waitFor({ state: 'visible', timeout: t });
+      if (textGone) await tab.page.getByText(textGone).filter({ visible: true }).first().waitFor({ state: 'hidden', timeout: t });
       if (networkIdle) {
         const deadline = Date.now() + t;
         while (Date.now() < deadline) {

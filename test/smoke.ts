@@ -538,18 +538,42 @@ async function main() {
     expect(!dr.isError && /drag:7\d|drag:8\d/.test(dr.text), 'drag 偏移拖拽未生效', dr.text);
 
     const som = await call('screenshot', { annotate: true });
-    expect(!som.isError && som.images === 1 && som.text.includes('已标注') && som.text.includes('视口'), 'SoM 标注截图失败', som.text);
+    expect(!som.isError && som.images === 1 && som.text.includes('已标注') && som.text.includes('视口') && som.text.includes('标注图例'), 'SoM 标注截图及图例失败', som.text);
 
-    // 通过 click_at 点中页面上的 canvas（利用 find 或固定位置不依赖 ref）
+    // 祖先上下文联合 find：Widget B 在行上，按钮本身只写“查看”
+    const rowFind = await call('find', { text: 'Widget B 查看', role: 'button' });
+    const rowBtn = rowFind.text.match(/\[ref=(\w+)\]/);
+    expect(rowBtn && rowFind.text.includes('位于：'), '祖先上下文 find 未命中 Widget B 的查看按钮', rowFind.text);
+    const rowClick = await call('click', { ref: rowBtn![1] });
+    expect(!rowClick.isError && rowClick.text.includes('picked:B'), '点击祖先上下文 find 找到的按钮未生效', rowClick.text);
+
+    // 自定义非原生下拉框（role=combobox）也能直接用 select_option
+    const ddRef = ref(r.text, 'combobox', 'Custom Priority');
+    const ddSel = await call('select_option', { ref: ddRef, values: ['Urgent'] });
+    expect(!ddSel.isError && ddSel.text.includes('priority:Urgent'), '自定义 combobox select_option 未生效', ddSel.text);
+
+    // 纯删除场景增量 Diff：关闭弹窗应报告移除行，不再误判无变化
+    const closeRef = ref(r.text, 'button', 'Close Modal');
+    const closed = await call('click', { ref: closeRef, snapshot: 'diff' });
+    expect(!closed.isError && closed.text.includes('移除') && !closed.text.includes('无变化'), '纯删除场景应报告移除行而非无变化', closed.text);
+
+    // wait_for(text) 过滤隐藏同名节点，等到真实可见 toast
+    await call('click', { ref: ref(r.text, 'button', 'Show Toast'), snapshot: 'none' });
+    const wt = await call('wait_for', { text: 'Async Toast Ready', timeout: 5000 });
+    expect(!wt.isError && wt.text.includes('Async Toast Ready'), 'wait_for 应忽略隐藏同名元素并等到可见文案', wt.text);
+
+    // 通过 click_at 点中页面上的 canvas，并验证越界坐标会被明确拦截
     const pad = await call('click_at', { x: 80, y: 40, element: '测试点击区域' });
     expect(!pad.isError, 'click_at 坐标点击失败', pad.text);
+    const oob = await call('click_at', { x: 99999, y: 99999, element: '越界坐标测试' });
+    expect(oob.isError && oob.text.includes('INVALID_ARGUMENT') && oob.text.includes('超出当前视口'), '越界 click_at 应返回 INVALID_ARGUMENT', oob.text);
   });
 
   await test('read_text Markdown 模式 + page_diagnostics 脱敏诊断 + 死循环检测 + 后台 tabId', async () => {
     const r = await call('navigate', { url: U('advanced.html') });
     const md = await call('read_text', { format: 'markdown' });
     expect(
-      !md.isError && md.text.includes('| Item | Price |') && md.text.includes('[Official Docs](https://example.com/docs)'),
+      !md.isError && md.text.includes('| Item | Price | Action |') && md.text.includes('[Official Docs](https://example.com/docs)'),
       'Markdown 读取应保留表格和链接',
       md.text,
     );

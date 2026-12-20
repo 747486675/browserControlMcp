@@ -165,8 +165,8 @@ export class RelayServer extends EventEmitter<RelayEvents> {
       });
     }
     let lastErr: unknown;
-    for (let i = 0; i < 25; i++) {
-      await new Promise((r) => setTimeout(r, 200));
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, i < 5 ? 50 : 150));
       try {
         await this.doStart();
         log.info('已接管插件控制');
@@ -336,6 +336,9 @@ export class RelayServer extends EventEmitter<RelayEvents> {
         invalidatePolicyCache();
         log.info(`用户在插件中${this.readOnly ? '开启' : '关闭'}了只读模式`);
         this.emit('mode-changed', this.readOnly);
+        break;
+      case 'extension.policyChanged':
+        invalidatePolicyCache();
         break;
       case 'extension.paused':
         log.warn('用户在插件中暂停了 AI 控制');

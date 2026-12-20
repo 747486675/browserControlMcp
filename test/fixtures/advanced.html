@@ -11,12 +11,33 @@
 <p>Reference link: <a href="https://example.com/docs">Official Docs</a></p>
 
 <table>
-  <thead><tr><th>Item</th><th>Price</th></tr></thead>
+  <thead><tr><th>Item</th><th>Price</th><th>Action</th></tr></thead>
   <tbody>
-    <tr><td>Widget A</td><td>100</td></tr>
-    <tr><td>Widget B</td><td>250</td></tr>
+    <tr><td>Widget A</td><td>100</td><td><button type="button" onclick="document.getElementById('row-out').textContent='picked:A'">查看</button></td></tr>
+    <tr><td>Widget B</td><td>250</td><td><button type="button" onclick="document.getElementById('row-out').textContent='picked:B'">查看</button></td></tr>
   </tbody>
 </table>
+<p id="row-out">picked:none</p>
+
+<div id="custom-dd-wrap">
+  <button id="custom-dd" type="button" role="combobox" aria-label="Custom Priority" aria-expanded="false">Low</button>
+  <div id="custom-menu" role="listbox" style="display:none">
+    <div role="option" data-v="Low">Low</div>
+    <div role="option" data-v="High">High</div>
+    <div role="option" data-v="Urgent">Urgent</div>
+  </div>
+  <p id="dd-out">priority:Low</p>
+</div>
+
+<div id="removable-modal" role="dialog" aria-label="Promo Modal">
+  <p>Special Offer Banner Line 1</p>
+  <p>Special Offer Banner Line 2</p>
+  <button id="close-modal" type="button">Close Modal</button>
+</div>
+
+<div style="display:none">Async Toast Ready</div>
+<p id="toast-out"></p>
+<button id="show-toast" type="button">Show Toast</button>
 
 <section>
   <label>User <input id="u"></label>
@@ -75,5 +96,28 @@ document.getElementById('trigger-fail').onclick = async () => {
 
 document.getElementById('delayed-nav').onclick = () => {
   setTimeout(() => { history.pushState({}, '', '/advanced.html?done=1'); }, 400);
+};
+
+document.getElementById('custom-dd').onclick = () => {
+  const menu = document.getElementById('custom-menu');
+  const open = menu.style.display === 'none';
+  menu.style.display = open ? 'block' : 'none';
+  document.getElementById('custom-dd').setAttribute('aria-expanded', String(open));
+};
+for (const opt of document.querySelectorAll('#custom-menu [role="option"]')) {
+  opt.addEventListener('click', () => {
+    const v = opt.getAttribute('data-v');
+    document.getElementById('custom-dd').textContent = v;
+    document.getElementById('dd-out').textContent = 'priority:' + v;
+    document.getElementById('custom-menu').style.display = 'none';
+  });
+}
+
+document.getElementById('close-modal').onclick = () => {
+  document.getElementById('removable-modal').remove();
+};
+
+document.getElementById('show-toast').onclick = () => {
+  setTimeout(() => { document.getElementById('toast-out').textContent = 'Async Toast Ready'; }, 250);
 };
 </script>

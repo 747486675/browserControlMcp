@@ -187,11 +187,16 @@ export class Tab {
     return run;
   }
 
-  /** 进行中的请求数（忽略挂起超过 10s 的长轮询） */
+  /** 进行中的请求数（忽略挂起超过 10s 的长轮询，并清理超过 60s 的僵尸记录防内存增长） */
   pendingRequests(): number {
-    const cutoff = Date.now() - 10_000;
+    const now = Date.now();
+    const cutoff = now - 10_000;
+    const staleCutoff = now - 60_000;
     let n = 0;
-    for (const started of this.inflight.values()) if (started > cutoff) n++;
+    for (const [req, started] of this.inflight.entries()) {
+      if (started < staleCutoff) this.inflight.delete(req);
+      else if (started > cutoff) n++;
+    }
     return n;
   }
 

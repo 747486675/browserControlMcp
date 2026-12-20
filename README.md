@@ -290,9 +290,9 @@ Claude、Codex、Cursor 可以都配置插件模式。
 
 | 工具 | 作用 |
 |---|---|
-| `navigate` | 打开网址。默认返回带 `[ref=eN]` 的页面快照；页面很大时可设 `snapshot=false` |
+| `navigate` | 打开网址。默认返回带 `[ref=eN]` 的页面快照；大页面可设 `snapshot=false`，异步 SPA 可设 `waitFor` 等关键文字出现 |
 | `snapshot` | 获取页面结构快照，支持 `ref` 局部、`depth` 层级、`interactiveOnly` 仅保留可交互控件及 `tabId` 后台读取 |
-| `find` | 按关键词（`text`）和/或角色（`role`）查找元素，只返回匹配项及其 ref，支持 `tabId` 后台查找 |
+| `find` | 按关键词（`text`）和/或角色（`role`）查找元素（支持结合父级表格行/卡片上下文精准定位按钮），只返回匹配项及其 ref，支持 `tabId` 后台查找 |
 | `read_text` | 读取纯文本或 `format="markdown"`（保留表格与链接 URL），支持 `offset` 分段和 `tabId` 后台读取 |
 | `click` / `type` / `select_option` / `hover` / `press_key` / `scroll` | 通过 ref 操作元素；写操作默认按 `auto` 在大页返回增量 Diff；`type` 支持富文本与追加；`scroll` 支持容器内滚动并报告进度 |
 | `fill_form` | 一次调用批量填写多个输入框/下拉框/复选框（可选附带提交），大幅省 Token 并合并安全确认 |
@@ -302,7 +302,7 @@ Claude、Codex、Cursor 可以都配置插件模式。
 | `tabs` | 列出、新建、切换、关闭标签页 |
 | `handle_dialog` | 处理 alert、confirm、prompt 对话框 |
 | `wait_for_download` | 等待下载完成并返回文件路径 |
-| `screenshot` | 截图（可视区域、整页或某个元素），支持 `annotate=true`（SoM 编号标注）与 `tabId` |
+| `screenshot` | 截图（1:1 CSS 像素，可视区域、整页或某个元素），支持 `annotate=true`（SoM 编号标注 + 元素图例）与 `tabId` |
 | `page_diagnostics` | 只读查看最近的控制台报错与失败网络请求（HTTP 4xx/5xx，敏感参数已自动脱敏） |
 | `go_back` / `go_forward` / `reload` | 后退、前进、刷新 |
 | `browser_status` | 查看模式、权限状态、连接状态、标签页、对话框、下载 |
@@ -349,6 +349,9 @@ Claude、Codex、Cursor 可以都配置插件模式。
 ---
 
 ## 常见问题
+
+**排查环境问题（一键自检）**
+- 运行 `npx -y browsercontrol-mcp doctor`（或本地源码 `node dist/index.js doctor`），可一次查看 Node 版本、Chrome 路径、已装插件的 Chrome 用户目录、配对令牌与端口状态。
 
 **Claude 显示 “Server disconnected”**
 - 多半是 Node 版本不对，常见于刚用 nvm 切换过版本。先点 “View logs”，如果看到 `需要 Node.js 22 或更高版本`，日志里会写出当前用的是哪个 node；
@@ -442,20 +445,21 @@ npm run pack:mcpb # 打包 Claude 桌面版扩展，输出 build/browsercontrol-
 BROWSER_MCP_MODE=extension SMOKE_CHROME=/path/to/chromium npx tsx test/smoke.ts   # Linux 服务器上加 xvfb-run -a
 ```
 
-当前回归规模：CDP 模式 28 项，插件模式 41 项。插件模式多出的是这些专项：
-- 分组隔离、拖出分组收回控制；
-- 真实确认弹窗、关窗即拒绝、敏感网站；
+当前回归规模：CDP 模式 33 项，插件模式 48 项。插件模式多出的是这些专项：
+- 分组隔离、拖出分组与重命名分组即时收回控制；
+- 真实确认弹窗、关窗即拒绝、敏感网站、只读模式（`READONLY_MODE`）；
 - 全部停止与恢复；
 - 连接鉴权、多实例交替接管；
-- 大页面的 `find` / `read_text`。
+- 大页面的增量 Diff、`find` 容器上下文匹配与 `read_text` Markdown 读取。
 
 **目录结构：**
 
 ```
 src/
-  index.ts            命令行入口：检查 Node 版本、处理子命令
+  index.ts            命令行入口：检查 Node 版本、处理子命令（setup-extension / doctor）
   server.ts           MCP 服务
   setup.ts            setup-extension：把插件复制到固定位置
+  doctor.ts           doctor：一键环境自检（Node / Chrome / 插件 Profile / 端口）
   config.ts           配置（环境变量）
   browser/            会话、标签页、快照、CDP 模式启动器
   core/               执行流水线、错误标准化

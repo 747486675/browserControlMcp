@@ -190,7 +190,10 @@ const RPC = {
   async 'chrome.tabs.create'(opts) {
     if (state.paused) throw new Error('PAUSED: AI 控制已被用户暂停');
     const windowId = await targetWindowId();
-    const tab = await chrome.tabs.create({ windowId, url: opts?.url || 'about:blank', active: true });
+    // 如果用户当前正在看自己非 AI 分组的标签页，后台静默建页不抢用户焦点
+    const [curActive] = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
+    const shouldActivate = !curActive || state.aiTabs.has(curActive.id);
+    const tab = await chrome.tabs.create({ windowId, url: opts?.url || 'about:blank', active: shouldActivate });
     state.aiTabs.add(tab.id); // 先登记，避免分组变化事件重复上报
     await addToAiGroup(tab.id, windowId);
     updateBadge();
@@ -557,6 +560,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'status': {
         const s = await settings();
         await refreshAiTabs();
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+        const currentTab = activeTab?.id !== undefined
+          ? {
+              id: activeTab.id,
+              url: activeTab.url || '',
+              title: activeTab.title || '',
+              inAi: state.aiTabs.has(activeTab.id),
+              supported: /^(https?:\/\/|about:blank)/i.test(activeTab.url || ''),
+            }
+          : null;
         return {
           connected: state.ws?.readyState === WebSocket.OPEN,
           paused: state.paused,
@@ -565,7 +578,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           aiTabs: state.aiTabs.size,
           attached: state.attached.size,
           lastError: state.lastError,
+          currentTab,
         };
+      }
+      case 'toggle-current-tab': {
+        const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+        if (!activeTab?.id) return { ok: false, error: '没有可操作的活动标签页' };
+        if (state.aiTabs.has(activeTab.id)) {
+          state.aiTabs.delete(activeTab.id);
+          if (state.attached.delete(activeTab.id)) await chrome.debugger.detach({ tabId: activeTab.id }).catch(() => {});
+          if (activeTab.groupId !== -1) await chrome.tabs.ungroup(activeTab.id).catch(() => {});
+          emit('chrome.tabs.onRemoved', [activeTab.id]);
+          updateBadge();
+          return { ok: true, inAi: false };
+        }
+        if (!/^(https?:\/\/|about:blank)/i.test(activeTab.url || '')) {
+          return { ok: false, error: 'Chrome 内部页面不支持交给 AI 控制' };
+        }
+        state.aiTabs.add(activeTab.id);
+        await addToAiGroup(activeTab.id, activeTab.windowId);
+        if (state.ready && !state.paused) {
+          emit('chrome.tabs.onCreated', [await chrome.tabs.get(activeTab.id).catch(() => activeTab)]);
+        }
+        updateBadge();
+        return { ok: true, inAi: true };
       }
       case 'pause':
         await pause();
@@ -576,7 +612,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'set-readonly':
         await setReadOnly(!!msg.readOnly);
         return { ok: true, readOnly: state.readOnly };
+      case 'policy-changed':
+        emit('extension.policyChanged', {});
+        return { ok: true };
       case 'settings-changed':
+        emit('extension.policyChanged', {});
         state.ws?.close();
         state.backoff = 1000;
         setTimeout(() => void connect(), 200);

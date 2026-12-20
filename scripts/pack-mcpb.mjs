@@ -63,6 +63,7 @@ const manifest = {
       env: {
         BROWSER_MCP_MODE: '${user_config.mode}',
         BROWSER_MCP_EXT_PORT: '${user_config.ext_port}',
+        BROWSER_MCP_EXT_PROFILE: '${user_config.ext_profile}',
       },
     },
   },
@@ -82,6 +83,13 @@ const manifest = {
       default: 9230,
       min: 1024,
       max: 65535,
+      required: false,
+    },
+    ext_profile: {
+      type: 'string',
+      title: '插件所在 Chrome 用户目录（可选）',
+      description: '多 Chrome 用户时可指定装有插件的目录名（如 Default / Profile 1）；留空自动识别',
+      default: '',
       required: false,
     },
   },

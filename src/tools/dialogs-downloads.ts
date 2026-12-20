@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { session, formatDownload } from '../browser/session.js';
-import { run } from '../core/executor.js';
+import { run, settleTab } from '../core/executor.js';
 import { defineTool } from './types.js';
 
 export const handleDialog = defineTool({
@@ -13,9 +13,10 @@ export const handleDialog = defineTool({
   destructive: true,
   handler: ({ accept, promptText }) =>
     run({ name: 'handle_dialog', tabScoped: false, allowWithDialog: true, settle: false, snapshotAfter: true }, async () => {
-      const text = await session.handleDialog(accept, promptText);
-      // 给页面一点时间响应对话框结果
-      await new Promise((r) => setTimeout(r, 300));
+      const { text, tab, navBefore } = await session.handleDialog(accept, promptText);
+      // 等待对话框结果触发的异步请求或页面跳转完成，避免返回旧快照
+      if (tab && !tab.closed) await settleTab(tab, navBefore);
+      else await new Promise((r) => setTimeout(r, 300));
       return { text };
     }),
 });

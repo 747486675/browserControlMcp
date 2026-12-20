@@ -9,6 +9,8 @@
   .actions { display: flex; gap: 8px; margin-top: 10px; }
   .actions button { flex: 1; }
   .readonly-on { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .handover-in { background: #f5f3ff; color: #5b21b6; border-color: #c4b5fd; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -20,13 +22,16 @@
   </div>
   <p class="muted" id="err"></p>
   <div class="actions">
+    <button id="handover">把当前标签页交给 AI</button>
+  </div>
+  <div class="actions">
     <button id="readonly">只读模式：关</button>
   </div>
   <div class="actions">
     <button id="toggle" class="danger">全部停止</button>
     <button id="options">设置</button>
   </div>
-  <p class="muted">AI 只能操作名为 “AI” 的标签页分组。开启只读模式后，AI 只能浏览与读取，无法点击、输入或上传文件。</p>
+  <p class="muted">AI 只能操作名为 “AI” 的标签页分组。点上方按钮即可一键交接或收回当前标签页。</p>
   <script src="popup.js" type="module"></script>
 </body>
 </html>

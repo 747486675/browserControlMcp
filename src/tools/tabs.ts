@@ -39,7 +39,8 @@ export const tabs = defineTool({
           case 'select': {
             const t = requireTab(id);
             session.tabs.setActive(t);
-            await t.bringIntoView();
+            // 插件模式下不抢用户前台标签页，仅更新 AI 当前操作目标
+            if (config.mode === 'cdp') await t.bringIntoView();
             return { text: `已切换到标签页 ${t.id}` };
           }
           case 'close': {
@@ -57,11 +58,9 @@ export const tabs = defineTool({
         }
         await session.ensure();
         const active = session.tabs.active;
-        const lines: string[] = [];
-        for (const t of session.tabs.list()) {
-          const d = await t.describe();
-          lines.push(`${t === active ? '*' : ' '} ${d.id}  ${d.title || '(无标题)'}  ${d.url}`);
-        }
+        const openTabs = session.tabs.list();
+        const descriptions = await Promise.all(openTabs.map((t) => t.describe()));
+        const lines = descriptions.map((d, i) => `${openTabs[i] === active ? '*' : ' '} ${d.id}  ${d.title || '(无标题)'}  ${d.url}`);
         return { text: lines.length ? `标签页（* 为当前）：\n${lines.join('\n')}` : '没有打开的标签页' };
       },
     ),

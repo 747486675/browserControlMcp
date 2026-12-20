@@ -5,9 +5,13 @@ const lines = (t) => t.split(/\s+/).map((s) => s.trim().toLowerCase()).filter(Bo
 
 async function load() {
   const s = await chrome.storage.local.get(['port', 'sensitive', 'trusted', 'audit']);
+  const sess = (await chrome.storage.session?.get(['sessionTrusted']).catch(() => ({}))) ?? {};
   $('port').value = s.port || DEFAULT_PORT;
   $('sensitive').value = (s.sensitive || DEFAULT_SENSITIVE).join('\n');
   $('trusted').value = (s.trusted || []).join('\n');
+  const sessionList = Array.isArray(sess.sessionTrusted) ? sess.sessionTrusted : [];
+  $('sessionTrusted').textContent = sessionList.length ? sessionList.join('、') : '（无）';
+  $('clearSession').disabled = sessionList.length === 0;
   const tbody = $('audit');
   tbody.textContent = '';
   for (const e of (s.audit || []).slice(-100).reverse()) {
@@ -34,6 +38,12 @@ $('save').addEventListener('click', async () => {
 
 $('reset').addEventListener('click', () => {
   $('sensitive').value = DEFAULT_SENSITIVE.join('\n');
+});
+
+$('clearSession').addEventListener('click', async () => {
+  await chrome.storage.session?.remove('sessionTrusted');
+  await chrome.runtime.sendMessage({ type: 'policy-changed' });
+  await load();
 });
 
 void load();

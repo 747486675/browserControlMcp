@@ -42,8 +42,17 @@ export interface GuardInput {
   withPausedTimeout?: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
+export interface ElementMeta {
+  tag: string;
+  type: string;
+  role: string;
+  isContentEditable: boolean;
+  isSecret: boolean;
+}
+
 export interface GuardResult {
   isSecret: boolean;
+  meta: ElementMeta | null;
 }
 
 export interface BatchFormFieldGuard {
@@ -55,12 +64,14 @@ export interface BatchFormFieldGuard {
 
 export interface BatchFormGuardResult {
   secretFlags: boolean[];
+  metas: (ElementMeta | null)[];
 }
 
 interface ElementInfo {
   tag: string;
   type: string;
   role: string;
+  isContentEditable: boolean;
   text: string;
   name: string;
   id: string;
@@ -89,6 +100,7 @@ function describeElement(el: Element): ElementInfo {
     tag,
     type,
     role,
+    isContentEditable: !!(el as HTMLElement).isContentEditable,
     text: clean((el as HTMLElement).innerText || e.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt')),
     name: el.getAttribute('name') || '',
     id: el.id || '',
@@ -123,6 +135,7 @@ async function describeElementAtPoint(page: Page, x: number, y: number): Promise
         tag,
         type,
         role,
+        isContentEditable: !!(el as HTMLElement).isContentEditable,
         text: clean((el as HTMLElement).innerText || e.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt')),
         name: el.getAttribute('name') || '',
         id: el.id || '',
@@ -169,6 +182,7 @@ async function describeFocusedElement(page: Page): Promise<{ info: ElementInfo |
           tag,
           type,
           role,
+          isContentEditable: !!(el as HTMLElement).isContentEditable,
           text: clean((el as HTMLElement).innerText || e.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt')),
           name: el.getAttribute('name') || '',
           id: el.id || '',
@@ -420,6 +434,9 @@ export async function guard(input: GuardInput): Promise<GuardResult> {
   }
 
   const isSecret = !!(info && isSecretField(info));
+  const meta: ElementMeta | null = info
+    ? { tag: info.tag, type: info.type, role: info.role, isContentEditable: info.isContentEditable, isSecret }
+    : null;
   const target = info
     ? `${info.tag}${info.type ? `[${info.type}]` : ''} ${info.btnText || info.text || info.name || info.placeholder}`.trim()
     : input.point
@@ -429,7 +446,7 @@ export async function guard(input: GuardInput): Promise<GuardResult> {
 
   if (config.mode !== 'extension') {
     audit({ ...base, decision: 'allowed' });
-    return { isSecret };
+    return { isSecret, meta };
   }
 
   const policy = await getPolicy();
@@ -440,7 +457,7 @@ export async function guard(input: GuardInput): Promise<GuardResult> {
 
   if (!config.safety) {
     audit({ ...base, decision: 'allowed' });
-    return { isSecret };
+    return { isSecret, meta };
   }
 
   const sensitive = matchHost(host, policy.sensitive);
@@ -450,11 +467,11 @@ export async function guard(input: GuardInput): Promise<GuardResult> {
     : riskOf(input, info, inspectFailed);
   if (reason && !alwaysConfirm && matchHost(host, policy.trusted)) {
     audit({ ...base, risk: reason, decision: 'allowed-trusted' });
-    return { isSecret };
+    return { isSecret, meta };
   }
   if (!reason) {
     audit({ ...base, decision: 'allowed' });
-    return { isSecret };
+    return { isSecret, meta };
   }
 
   await requestConfirm({
@@ -469,10 +486,10 @@ export async function guard(input: GuardInput): Promise<GuardResult> {
     signal: input.signal,
     withPausedTimeout: input.withPausedTimeout,
   });
-  return { isSecret };
+  return { isSecret, meta };
 }
 
-/** 批量填表安全校验：整张表单合并为最多一次确认弹窗，避免连续弹窗打断用户 */
+/** 批量填表安全校验：并行读取各字段属性，整张表单合并为最多一次确认弹窗 */
 export async function guardBatchForm(opts: {
   tab: Tab;
   fields: BatchFormFieldGuard[];
@@ -484,22 +501,32 @@ export async function guardBatchForm(opts: {
   const url = opts.tab.page.url();
   const host = hostOf(url);
 
+  const inspectOne = async (loc: Locator, labelForStale: string): Promise<{ info: ElementInfo | null; failed: boolean }> => {
+    try {
+      return { info: await loc.evaluate(describeElement, undefined, { timeout: 2_000 }), failed: false };
+    } catch {
+      const count = await loc.count().catch(() => -1);
+      if (count === 0) throw new ToolError('REF_STALE', `${labelForStale} 已不存在`, { beforeDispatch: true });
+      return { info: null, failed: true };
+    }
+  };
+
+  const [fieldInspections, submitInspection] = await Promise.all([
+    Promise.all(opts.fields.map((f) => inspectOne(f.locator, `ref ${f.ref} 对应的元素`))),
+    opts.submitLocator ? inspectOne(opts.submitLocator, '提交按钮') : Promise.resolve(null),
+  ]);
+
   const secretFlags: boolean[] = [];
+  const metas: (ElementMeta | null)[] = [];
   const reasons: string[] = [];
   const summaryLines: string[] = [];
 
-  for (const f of opts.fields) {
-    let info: ElementInfo | null = null;
-    let failed = false;
-    try {
-      info = await f.locator.evaluate(describeElement, undefined, { timeout: 2_000 });
-    } catch {
-      const count = await f.locator.count().catch(() => -1);
-      if (count === 0) throw new ToolError('REF_STALE', `ref ${f.ref} 对应的元素已不存在`, { beforeDispatch: true });
-      failed = true;
-    }
+  for (let i = 0; i < opts.fields.length; i++) {
+    const f = opts.fields[i];
+    const { info, failed } = fieldInspections[i];
     const secret = !!(info && isSecretField(info));
     secretFlags.push(secret);
+    metas.push(info ? { tag: info.tag, type: info.type, role: info.role, isContentEditable: info.isContentEditable, isSecret: secret } : null);
     const label = f.elementDesc || info?.placeholder || info?.name || info?.text || f.ref;
     const shown = secret ? '•'.repeat(Math.min(f.value.length, 8)) || '(空)' : f.value.slice(0, 40);
     summaryLines.push(`${label}: ${shown}`);
@@ -507,19 +534,10 @@ export async function guardBatchForm(opts: {
     else if (failed) reasons.push(`无法读取字段「${label}」属性`);
   }
 
-  if (opts.submitLocator) {
-    let sInfo: ElementInfo | null = null;
-    let sFailed = false;
-    try {
-      sInfo = await opts.submitLocator.evaluate(describeElement, undefined, { timeout: 2_000 });
-    } catch {
-      const count = await opts.submitLocator.count().catch(() => -1);
-      if (count === 0) throw new ToolError('REF_STALE', '提交按钮已不存在', { beforeDispatch: true });
-      sFailed = true;
-    }
-    const clickRisk = riskOf({ action: 'click', tab: opts.tab }, sInfo, sFailed);
+  if (submitInspection) {
+    const clickRisk = riskOf({ action: 'click', tab: opts.tab }, submitInspection.info, submitInspection.failed);
     if (clickRisk) reasons.push(clickRisk);
-    summaryLines.push(`提交按钮: ${sInfo?.btnText || sInfo?.text || '(提交)'}`);
+    summaryLines.push(`提交按钮: ${submitInspection.info?.btnText || submitInspection.info?.text || '(提交)'}`);
   }
 
   const target = `批量填写 ${opts.fields.length} 个字段${opts.submitLocator ? '并提交' : ''}`;
@@ -528,7 +546,7 @@ export async function guardBatchForm(opts: {
 
   if (config.mode !== 'extension') {
     audit({ ...base, decision: 'allowed' });
-    return { secretFlags };
+    return { secretFlags, metas };
   }
 
   const policy = await getPolicy();
@@ -539,7 +557,7 @@ export async function guardBatchForm(opts: {
 
   if (!config.safety) {
     audit({ ...base, decision: 'allowed' });
-    return { secretFlags };
+    return { secretFlags, metas };
   }
 
   const sensitive = matchHost(host, policy.sensitive);
@@ -548,11 +566,11 @@ export async function guardBatchForm(opts: {
     : reasons[0] || null;
   if (reason && !sensitive && matchHost(host, policy.trusted)) {
     audit({ ...base, risk: reason, decision: 'allowed-trusted' });
-    return { secretFlags };
+    return { secretFlags, metas };
   }
   if (!reason) {
     audit({ ...base, decision: 'allowed' });
-    return { secretFlags };
+    return { secretFlags, metas };
   }
 
   await requestConfirm({
@@ -566,5 +584,5 @@ export async function guardBatchForm(opts: {
     signal: opts.signal,
     withPausedTimeout: opts.withPausedTimeout,
   });
-  return { secretFlags };
+  return { secretFlags, metas };
 }

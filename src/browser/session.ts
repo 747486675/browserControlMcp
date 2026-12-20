@@ -216,7 +216,7 @@ export class BrowserSession {
     const tab = this.tabs.register(page, { activate: true });
     this.tabs.setActive(tab);
     if (url) await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await page.bringToFront().catch(() => undefined);
+    if (config.mode === 'cdp') await page.bringToFront().catch(() => undefined);
     return tab;
   }
 
@@ -267,7 +267,7 @@ export class BrowserSession {
     return { promise, cancel: () => this.dialogWaiters.delete(resolver) };
   }
 
-  async handleDialog(accept: boolean, promptText?: string): Promise<string> {
+  async handleDialog(accept: boolean, promptText?: string): Promise<{ text: string; tab: Tab | undefined; navBefore: number }> {
     let pd = this.activeDialog();
     if (!pd) {
       // 对话框事件可能稍晚到达（尤其插件模式经中转转发），稍等一下
@@ -276,6 +276,8 @@ export class BrowserSession {
       w.cancel();
     }
     if (!pd) throw new ToolError('INVALID_ARGUMENT', '当前没有待处理的对话框', { hint: '无需处理。' });
+    const tab = pd.tab ?? this.tabs.byPage(pd.page);
+    const navBefore = tab?.navCount ?? 0;
     this.clearDialog();
     try {
       if (accept) await pd.dialog.accept(promptText);
@@ -283,7 +285,11 @@ export class BrowserSession {
     } catch (e) {
       throw normalizeError(e);
     }
-    return `已${accept ? '确认(accept)' : '取消(dismiss)'}对话框 ${pd.type}「${pd.message}」`;
+    return {
+      text: `已${accept ? '确认(accept)' : '取消(dismiss)'}对话框 ${pd.type}「${pd.message}」`,
+      tab,
+      navBefore,
+    };
   }
 
   private clearDialog() {

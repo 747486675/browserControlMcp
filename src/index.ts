@@ -26,6 +26,9 @@ const cmd = process.argv[2];
 if (cmd === 'setup-extension' || cmd === 'extension-path') {
   const { setupExtension } = await import('./setup.js');
   setupExtension(cmd === 'extension-path');
+} else if (cmd === 'doctor') {
+  const { runDoctor } = await import('./doctor.js');
+  await runDoctor();
 } else if (cmd === '--version' || cmd === '-v') {
   const { createRequire } = await import('node:module');
   const pkg = createRequire(import.meta.url)('../package.json') as { version: string };
@@ -38,6 +41,7 @@ if (cmd === 'setup-extension' || cmd === 'extension-path') {
       '用法：',
       '  browser-mcp                    启动 MCP 服务（由 AI 客户端调用，通常不需要手动运行）',
       '  browser-mcp setup-extension    把 Chrome 插件复制到 ~/.browser-mcp/extension，并显示安装步骤',
+      '  browser-mcp doctor             检查 Node、Chrome、插件用户目录、令牌与端口状态',
       '  browser-mcp extension-path     只显示随包附带的插件目录',
       '  browser-mcp --version          显示版本',
       '',

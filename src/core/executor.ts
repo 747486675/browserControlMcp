@@ -24,8 +24,10 @@ export interface RunOptions {
   tabId?: string;
   /** 幂等操作：瞬时错误时可放心重试 */
   idempotent?: boolean;
-  /** 动作后等待页面平静（默认 true） */
-  settle?: boolean;
+  /** 动作后等待页面平静（默认 true；'fast' 用于普通输入/悬停/滚动等非跳转动作，无网络请求时 80ms 即可返回） */
+  settle?: boolean | 'fast';
+  /** 是否要求窗口非最小化（默认 true；纯 DOM/a11y 只读工具可设 false 省去 CDP 往返） */
+  needsVisible?: boolean;
   /** 结果末尾附带快照模式：false/'none' 不附带，true/'full' 全量，'auto' 大页小变更用 diff，'diff' 强制增量 */
   snapshotAfter?: boolean | SnapshotMode;
   /** 有待处理对话框时也允许执行 */
@@ -111,7 +113,8 @@ interface ResolvedRunOptions {
   tabScoped: boolean;
   tabId: string | undefined;
   idempotent: boolean;
-  settle: boolean;
+  settle: boolean | 'fast';
+  needsVisible: boolean;
   snapshotMode: SnapshotMode;
   allowWithDialog: boolean;
   trackStuckKey: string | undefined;
@@ -137,6 +140,7 @@ export async function run(opts: RunOptions, action: (ctx: ActionContext) => Prom
     tabId: opts.tabId?.trim() || undefined,
     idempotent: opts.idempotent ?? false,
     settle: opts.settle ?? true,
+    needsVisible: opts.needsVisible ?? true,
     snapshotMode: normalizeSnapshotMode(opts.snapshotAfter),
     allowWithDialog: opts.allowWithDialog ?? false,
     trackStuckKey: opts.trackStuckKey,
@@ -246,7 +250,7 @@ async function attemptOnce(
   return tab.enqueue(async () => {
     if (ctrl.signal.aborted) throw ctrl.signal.reason;
     if (tab.closed) throw new ToolError('TAB_CLOSED', `标签页 ${tab.id} 已关闭`, { beforeDispatch: true, transient: !o.tabId });
-    if (!o.tabId && (await tab.ensureWindowShown())) {
+    if (o.needsVisible && !o.tabId && (await tab.ensureWindowShown())) {
       session.pushEvent('浏览器窗口处于最小化状态（不会渲染，操作会卡住），已自动还原。');
     }
     const navBefore = tab.navCount;
@@ -284,7 +288,7 @@ async function attemptOnce(
       );
     }
 
-    if (o.settle) await settleTab(tab, navBefore);
+    if (o.settle) await settleTab(tab, navBefore, o.settle === 'fast' ? 80 : config.settleQuiet);
     log.debug(`${o.name}: settle 完成`);
     if (ctrl.signal.aborted) throw ctrl.signal.reason;
 
@@ -308,24 +312,28 @@ async function attemptOnce(
 
 /**
  * 等待页面平静：
- * - 动作结束后至少观察 settleQuiet 毫秒（捕获"点击后稍晚才发起"的请求或跳转）；
- * - 期间若发生跳转，等待 DOMContentLoaded；
- * - 网络空闲 settleQuiet 毫秒即返回；总时长不超过 settleMax。
+ * - 动作结束后至少观察 quietMs 毫秒（普通写操作 80ms，点击/导航/提交为 settleQuiet 300ms）；
+ * - 期间若发生跳转，等待 DOMContentLoaded 并切回完整 settleQuiet；
+ * - 若动作期间发起了网络请求，则等待全部请求结束并保持安静 settleQuiet；总时长不超过 settleMax。
  */
-export async function settleTab(tab: Tab, navBefore: number): Promise<void> {
+export async function settleTab(tab: Tab, navBefore: number, initialQuietMs = config.settleQuiet): Promise<void> {
   const actionEnd = Date.now();
   const deadline = actionEnd + config.settleMax;
   let navSeen = navBefore;
+  let sawActivity = tab.pendingRequests() > 0 || tab.lastNetActivity >= actionEnd - 50;
   while (Date.now() < deadline) {
     if (tab.closed || session.pendingDialog) return;
     if (tab.navCount !== navSeen) {
       navSeen = tab.navCount;
+      sawActivity = true;
       await tab.waitDomReady(Math.max(1, deadline - Date.now()));
       continue;
     }
+    if (tab.pendingRequests() > 0 || tab.lastNetActivity > actionEnd) sawActivity = true;
+    const needQuiet = sawActivity ? config.settleQuiet : initialQuietMs;
     const quietSince = Math.max(tab.lastNetActivity, actionEnd);
-    if (tab.pendingRequests() === 0 && Date.now() - quietSince >= config.settleQuiet) return;
-    await sleep(50);
+    if (tab.pendingRequests() === 0 && Date.now() - quietSince >= needQuiet) return;
+    await sleep(30);
   }
 }
 

@@ -27,8 +27,32 @@ async function refresh() {
   $('readonly').dataset.on = s.readOnly ? '1' : '';
   $('readonly').textContent = s.readOnly ? '只读模式：开（仅浏览与读取）' : '只读模式：关';
   $('readonly').className = s.readOnly ? 'readonly-on' : '';
+
+  const btn = $('handover');
+  const cur = s.currentTab;
+  if (!cur) {
+    btn.disabled = true;
+    btn.textContent = '无活动标签页';
+    btn.className = '';
+  } else if (cur.inAi) {
+    btn.disabled = false;
+    btn.textContent = '将当前标签页移出 AI 分组';
+    btn.className = 'handover-in';
+  } else if (!cur.supported) {
+    btn.disabled = true;
+    btn.textContent = '当前页面不支持交给 AI';
+    btn.className = '';
+  } else {
+    btn.disabled = false;
+    btn.textContent = '把当前标签页交给 AI';
+    btn.className = 'primary';
+  }
 }
 
+$('handover').addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'toggle-current-tab' });
+  await refresh();
+});
 $('toggle').addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: $('toggle').dataset.paused ? 'resume' : 'pause' });
   await refresh();

@@ -14,6 +14,7 @@ import type { Tab } from './tabs.js';
 const REF_RE = /^(f\d+)?e\d+$/;
 const INTERACTIVE_LINE_RE =
   /^-\s+(button|link|textbox|searchbox|combobox|listbox|option|checkbox|radio|switch|slider|spinbutton|menuitem|menuitemcheckbox|menuitemradio|tab|treeitem|input|textarea|select)\b|\[cursor=pointer\]/i;
+const ITEM_CONTAINER_RE = /^-\s+(row|listitem|article|dialog|alertdialog|form|group|tabpanel)\b/i;
 
 export type SnapshotMode = 'auto' | 'full' | 'diff' | 'none';
 
@@ -39,6 +40,30 @@ export interface SnapshotDetailedResult {
   unchanged: boolean;
 }
 
+/** 按行边界截断，绝不把行尾的 [ref=eN] 拦腰截断成另一个错误 ref */
+export function truncateAtLineBoundary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.lastIndexOf('\n', maxChars);
+  if (cut > Math.floor(maxChars * 0.5)) return text.slice(0, cut);
+  // 单行超长时仍尽量避开截断 [ref=...] 标记
+  const head = text.slice(0, maxChars).replace(/\s*\[ref=[^\]]*$/, '');
+  return head;
+}
+
+/** 截断单条 find 结果时始终完整保留 [ref=...] 与尾部位置上下文，防止长标题把 ref 截掉 */
+export function truncateFindLinePreservingRef(line: string, maxChars = 320): string {
+  if (line.length <= maxChars) return line;
+  const refMatch = line.match(/(\[ref=(?:f\d+)?e\d+\])/);
+  if (!refMatch) return line.slice(0, maxChars - 1) + '…';
+  const refTag = refMatch[1];
+  const refIdx = line.indexOf(refTag);
+  const tail = line.slice(refIdx); // 包含 [ref=...] 及后面的“（位于：...）”
+  const keptTail = tail.length > 140 ? `${refTag}${tail.slice(refTag.length, 136)}…` : tail;
+  const budget = Math.max(40, maxChars - keptTail.length - 2);
+  const prefix = line.slice(0, refIdx).trimEnd();
+  if (prefix.length <= budget) return `${prefix} ${keptTail}`.trim();
+  return `${prefix.slice(0, budget)}… ${keptTail}`;
+}
 function hashText(s: string): string {
   return createHash('sha1').update(s).digest('hex').slice(0, 12);
 }
@@ -71,12 +96,12 @@ export function filterInteractiveYaml(yaml: string): string {
 
 /**
  * 线性时间增量快照比对：
- * 找出相对 prevLines 新增或变化的行，并补充祖先链与紧邻上下文，按块输出。
+ * 同时追踪新增/变更行（+ ）与移除行（- ），补充祖先链与紧邻上下文，避免关闭弹窗等纯删除场景被误判为无变化。
  */
 export function computeSnapshotDiff(
   prevLines: string[],
   currLines: string[],
-): { diffBody: string; changedCount: number } {
+): { diffBody: string; changedCount: number; removedCount: number } {
   const prevPositions = new Map<string, number[]>();
   for (let i = 0; i < prevLines.length; i++) {
     const l = prevLines[i];
@@ -89,14 +114,25 @@ export function computeSnapshotDiff(
   }
 
   const changed = new Uint8Array(currLines.length);
+  const removedBefore = new Map<number, string[]>();
   let changedCount = 0;
+  let removedCount = 0;
   let prevCursor = -1;
+
+  const recordRemoved = (beforeCurrIdx: number, fromPrev: number, toPrevExclusive: number) => {
+    if (toPrevExclusive <= fromPrev) return;
+    const slice = prevLines.slice(fromPrev, toPrevExclusive);
+    removedCount += slice.length;
+    const existing = removedBefore.get(beforeCurrIdx);
+    if (existing) existing.push(...slice);
+    else removedBefore.set(beforeCurrIdx, slice);
+  };
+
   for (let i = 0; i < currLines.length; i++) {
     const l = currLines[i];
     const positions = prevPositions.get(l);
     let matched = -1;
     if (positions) {
-      // 二分找第一个 > prevCursor 的位置
       let lo = 0;
       let hi = positions.length;
       while (lo < hi) {
@@ -106,64 +142,87 @@ export function computeSnapshotDiff(
       }
       if (lo < positions.length) {
         const cand = positions[lo];
-        // 高频模板行只允许就近匹配，避免跨几百行误对齐；稀有行允许全局锚定
         if (positions.length <= 3 || cand - prevCursor <= 60) {
           matched = cand;
         }
       }
     }
     if (matched >= 0) {
+      if (matched > prevCursor + 1) recordRemoved(i, prevCursor + 1, matched);
       prevCursor = matched;
     } else {
       changed[i] = 1;
       changedCount++;
     }
   }
+  if (prevCursor + 1 < prevLines.length) {
+    recordRemoved(currLines.length, prevCursor + 1, prevLines.length);
+  }
 
-  if (changedCount === 0) return { diffBody: '', changedCount: 0 };
+  if (changedCount === 0 && removedCount === 0) return { diffBody: '', changedCount: 0, removedCount: 0 };
 
-  // 选中变更行 + 祖先链 + 上下各 1 行上下文
+  // 选中变更行与移除锚点 + 祖先链 + 上下各 1 行上下文
   const include = new Uint8Array(currLines.length);
-  for (let i = 0; i < currLines.length; i++) {
-    if (!changed[i]) continue;
-    include[i] = 1;
-    if (i > 0) include[i - 1] = 1;
-    if (i + 1 < currLines.length) include[i + 1] = 1;
-    let curIndent = currLines[i].search(/\S/);
-    for (let j = i - 1; j >= 0 && curIndent > 0; j--) {
+  const markWithAncestors = (idx: number) => {
+    if (idx < 0 || idx >= currLines.length) return;
+    include[idx] = 1;
+    if (idx > 0) include[idx - 1] = 1;
+    if (idx + 1 < currLines.length) include[idx + 1] = 1;
+    let curIndent = currLines[idx].search(/\S/);
+    for (let j = idx - 1; j >= 0 && curIndent > 0; j--) {
       const pi = currLines[j].search(/\S/);
       if (pi >= 0 && pi < curIndent) {
         include[j] = 1;
         curIndent = pi;
       }
     }
+  };
+
+  for (let i = 0; i < currLines.length; i++) {
+    if (changed[i] || removedBefore.has(i)) markWithAncestors(i);
   }
+  if (removedBefore.has(currLines.length) && currLines.length > 0) {
+    markWithAncestors(currLines.length - 1);
+  }
+
+  const formatRemoved = (lines: string[]): string[] => {
+    if (lines.length <= 6) return lines.map((l) => `- ${l}`);
+    return [...lines.slice(0, 4).map((l) => `- ${l}`), `- ...（此位置共移除 ${lines.length} 行）`];
+  };
 
   const out: string[] = [];
   let prevIncluded = -1;
   for (let i = 0; i < currLines.length; i++) {
-    if (!include[i]) continue;
+    const rem = removedBefore.get(i);
+    if (!include[i] && !rem) continue;
     if (prevIncluded >= 0 && i > prevIncluded + 1) out.push('...');
     else if (prevIncluded < 0 && i > 0) out.push('...');
-    out.push(changed[i] ? `+ ${currLines[i]}` : `  ${currLines[i]}`);
-    prevIncluded = i;
+    if (rem) out.push(...formatRemoved(rem));
+    if (include[i]) {
+      out.push(changed[i] ? `+ ${currLines[i]}` : `  ${currLines[i]}`);
+      prevIncluded = i;
+    }
   }
-  if (prevIncluded >= 0 && prevIncluded < currLines.length - 1) out.push('...');
+  const tailRem = removedBefore.get(currLines.length);
+  if (tailRem) out.push(...formatRemoved(tailRem));
+  else if (prevIncluded >= 0 && prevIncluded < currLines.length - 1) out.push('...');
 
-  return { diffBody: out.join('\n'), changedCount };
+  return { diffBody: out.join('\n'), changedCount, removedCount };
 }
 
 export async function takeSnapshotDetailed(tab: Tab, opts: SnapshotOptions = {}): Promise<SnapshotDetailedResult> {
   const page = tab.page;
+  const titlePromise = page.title().catch(() => '');
   let yaml: string;
   try {
     yaml = opts.ref
       ? await (await resolveRef(tab, opts.ref)).ariaSnapshot({ mode: 'ai', depth: opts.depth, timeout: config.actionTimeout })
       : await snapshotWithRetry(page, opts.depth);
   } catch (e) {
+    titlePromise.catch(() => undefined);
     throw normalizeError(e);
   }
-  const title = (await page.title().catch(() => '')).replace(/\s+/g, ' ').trim();
+  const title = (await titlePromise).replace(/\s+/g, ' ').trim();
   const url = page.url();
   const fullBody = yaml.trim() || '(页面为空)';
   const fullHash = hashText(fullBody);
@@ -176,20 +235,24 @@ export async function takeSnapshotDetailed(tab: Tab, opts: SnapshotOptions = {})
 
   // 计算是否采用增量快照（仅整页且同一 URL 且有历史快照时）
   if (isWholePage && (mode === 'diff' || mode === 'auto') && prev && prev.url === url) {
-    const { diffBody, changedCount } = computeSnapshotDiff(prev.lines, fullLines);
-    if (shouldCache) tab.lastSnapshot = { url, lines: fullLines, hash: fullHash };
-
-    const isSame = prev.hash === fullHash || changedCount === 0;
+    const isSame = prev.hash === fullHash;
     if (isSame) {
+      if (shouldCache) tab.lastSnapshot = { url, lines: fullLines, hash: fullHash };
       const header = `[标签页 ${tab.id}] ${title}\nURL: ${url}\n（增量快照：页面与上次相比无变化，共 ${fullLines.length} 行；如需完整结构请调用 snapshot）`;
       return { text: header, hash: fullHash, isDiff: true, unchanged: true };
     }
 
+    const { diffBody, changedCount, removedCount } = computeSnapshotDiff(prev.lines, fullLines);
+    if (shouldCache) tab.lastSnapshot = { url, lines: fullLines, hash: fullHash };
+
+    const totalChanges = changedCount + removedCount;
+    const baseLen = Math.max(fullLines.length, prev.lines.length, 1);
     const useDiff =
-      mode === 'diff' ||
-      ((fullLines.length >= 40 || fullBody.length >= 2_000) &&
-        changedCount / fullLines.length < 0.4 &&
-        diffBody.length < fullBody.length * 0.7);
+      diffBody.length > 0 &&
+      (mode === 'diff' ||
+        ((fullLines.length >= 40 || fullBody.length >= 2_000) &&
+          totalChanges / baseLen < 0.4 &&
+          diffBody.length < fullBody.length * 0.7));
 
     if (useDiff) {
       const max = opts.maxChars ?? config.snapshotMaxChars;
@@ -197,9 +260,15 @@ export async function takeSnapshotDetailed(tab: Tab, opts: SnapshotOptions = {})
       let truncNote = '';
       if (body.length > max) {
         truncNote = `\n... (增量快照已截断，共 ${body.length} 字符。建议用 snapshot/find/read_text 按需查看)`;
-        body = body.slice(0, max);
+        body = truncateAtLineBoundary(body, max);
       }
-      const header = `[标签页 ${tab.id}] ${title}\nURL: ${url}\n（增量快照：共 ${changedCount} 处变化，标 + 为新增/变更行；如需完整页面请调用 snapshot）`;
+      const stat = [
+        changedCount ? `新增/变更 ${changedCount} 处` : '',
+        removedCount ? `移除 ${removedCount} 行` : '',
+      ]
+        .filter(Boolean)
+        .join('，');
+      const header = `[标签页 ${tab.id}] ${title}\nURL: ${url}\n（增量快照：${stat}，标 + 为新增/变更、- 为移除；如需完整页面请调用 snapshot）`;
       return {
         text: `${header}\n<page_content untrusted="true">\n${body}\n</page_content>${truncNote}`,
         hash: fullHash,
@@ -220,7 +289,7 @@ export async function takeSnapshotDetailed(tab: Tab, opts: SnapshotOptions = {})
   let truncNote = '';
   if (body.length > max) {
     truncNote = `\n... (快照过长已截断，共 ${body.length} 字符。建议：用 find 按关键词/role 找元素，用 read_text 读取文字内容，或用 snapshot 的 ref/depth/interactiveOnly 参数缩小范围)`;
-    body = body.slice(0, max);
+    body = truncateAtLineBoundary(body, max);
   }
   return {
     text: `${header}\n<page_content untrusted="true">\n${body}\n</page_content>${truncNote}`,
@@ -234,7 +303,11 @@ export async function takeSnapshot(tab: Tab, opts: SnapshotOptions = {}): Promis
   return (await takeSnapshotDetailed(tab, opts)).text;
 }
 
-/** 在整页快照里按关键词和/或 ARIA 角色查找元素，只返回匹配的行（带 ref），大页面上比完整快照省得多 */
+/**
+ * 在整页快照里按关键词和/或 ARIA 角色查找元素（支持语义容器子树上下文联合匹配）：
+ * 例如搜 text="Widget B 查看", role="button" 或 text="G1234 预订", role="button" 时，
+ * 即使 "Widget B" / "G1234" 在同行兄弟单元格或卡片标题里、按钮本身只写 "查看"/"预订"，也能一步精准命中。
+ */
 export async function findInSnapshot(tab: Tab, query: string | undefined, limit: number, role?: string): Promise<string> {
   let yaml: string;
   try {
@@ -247,50 +320,149 @@ export async function findInSnapshot(tab: Tab, query: string | undefined, limit:
   if (!words.length && !roleWant) {
     throw new ToolError('INVALID_ARGUMENT', 'find 需要至少提供 text 或 role 之一', { beforeDispatch: true });
   }
-  const lines = yaml.split('\n');
-  const hits: string[] = [];
-  let total = 0;
 
-  const matches = (line: string): boolean => {
+  interface ParsedLine {
+    indent: number;
+    trimmed: string;
+    directLower: string; // 去掉 [ref=...]，保留角色名以兼容 find(text="table")
+    contentText: string; // 去掉角色名与所有 [attr] 后的纯内容文本（避免 "b" 误匹配 "button"）
+    contentLower: string;
+    role: string;
+    hasRef: boolean;
+    endIdx: number; // 本节点子树的结束行（不含）
+    ancestors: number[]; // 所有祖先索引（从外到内）
+  }
+
+  const stripAttrs = (s: string) => s.replace(/\s*\[[^\]]+\]/g, '');
+  const extractContent = (trimmed: string): string =>
+    stripAttrs(trimmed)
+      .replace(/^-\s*[a-z0-9_-]+\s*/i, '')
+      .replace(/^:\s*/, '')
+      .replace(/:$/, '')
+      .replace(/^"(.*)"$/, '$1')
+      .trim();
+
+  const rawLines = yaml.split('\n');
+  const parsed: ParsedLine[] = [];
+  for (const line of rawLines) {
     const trimmed = line.trim();
-    if (!trimmed) return false;
-    if (roleWant) {
-      const m = trimmed.match(/^-\s+([a-z0-9_-]+)/i);
-      if (!m || m[1].toLowerCase() !== roleWant) return false;
+    if (!trimmed) continue;
+    const indent = line.search(/\S/);
+    const roleMatch = trimmed.match(/^-\s+([a-z0-9_-]+)/i);
+    const contentText = extractContent(trimmed);
+    parsed.push({
+      indent,
+      trimmed,
+      directLower: trimmed.replace(/\s*\[ref=[^\]]+\]/g, '').toLowerCase(),
+      contentText,
+      contentLower: contentText.toLowerCase(),
+      role: roleMatch ? roleMatch[1].toLowerCase() : '',
+      hasRef: /\[ref=/.test(trimmed),
+      endIdx: 0,
+      ancestors: [],
+    });
+  }
+
+  // 一趟扫描构建祖先链与每个节点的子树范围 [i, endIdx)
+  const stack: number[] = [];
+  for (let i = 0; i < parsed.length; i++) {
+    while (stack.length && parsed[stack[stack.length - 1]].indent >= parsed[i].indent) {
+      parsed[stack.pop()!].endIdx = i;
     }
-    if (words.length) {
-      const lower = trimmed.toLowerCase();
-      if (!words.every((w) => lower.includes(w))) return false;
+    parsed[i].ancestors = [...stack];
+    stack.push(i);
+  }
+  while (stack.length) parsed[stack.pop()!].endIdx = parsed.length;
+
+  // 缓存局部语义容器（row/listitem/article/dialog/form/group/tabpanel 或 <=20 行的 generic 卡片）的子树纯内容文本
+  const containerCache = new Map<number, { lower: string; summary: string }>();
+  const getContainerText = (idx: number): { lower: string; summary: string } => {
+    let cached = containerCache.get(idx);
+    if (cached) return cached;
+    const node = parsed[idx];
+    const parts: string[] = [];
+    for (let k = idx; k < node.endIdx; k++) {
+      if (parsed[k].contentText) parts.push(parsed[k].contentText);
     }
-    return true;
+    const joined = parts.join(' ');
+    const summary = `${node.role || 'item'}: ${parts.slice(0, 4).join(' | ')}`.slice(0, 100);
+    cached = { lower: joined.toLowerCase(), summary };
+    containerCache.set(idx, cached);
+    return cached;
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!matches(line)) continue;
-    total++;
-    if (hits.length >= limit) continue;
-    let text = line.trim().replace(/^- /, '');
-    // 匹配到的是纯文本行（没有 ref）时，带上最近的有 ref 的上级元素，方便后续操作
-    if (!/\[ref=/.test(text)) {
-      const indent = line.search(/\S/);
-      for (let j = i - 1; j >= 0; j--) {
-        const pl = lines[j];
-        if (pl.search(/\S/) < indent && /\[ref=/.test(pl)) {
-          text += `   ← 所在元素：${pl.trim().replace(/^- /, '').slice(0, 160)}`;
+  const isScopedContainer = (idx: number): boolean => {
+    const n = parsed[idx];
+    const span = n.endIdx - idx;
+    if (span <= 1) return false;
+    if (ITEM_CONTAINER_RE.test(n.trimmed)) return span <= 40;
+    if (n.role === 'generic') return span <= 20;
+    return false;
+  };
+
+  const directHits: string[] = [];
+  const contextHits: string[] = [];
+  let directTotal = 0;
+  let contextTotal = 0;
+
+  const formatLine = (i: number, ctxNote?: string) => {
+    const n = parsed[i];
+    let text = n.trimmed.replace(/^- /, '');
+    if (!n.hasRef) {
+      for (let j = n.ancestors.length - 1; j >= 0; j--) {
+        const anc = parsed[n.ancestors[j]];
+        if (anc.hasRef) {
+          text += `   ← 所在元素：${anc.trimmed.replace(/^- /, '').slice(0, 140)}`;
           break;
         }
       }
+    } else if (ctxNote) {
+      text += `   （位于：${ctxNote}）`;
     }
-    hits.push(text.length > 300 ? text.slice(0, 300) + '…' : text);
+    return truncateFindLinePreservingRef(text, 320);
+  };
+
+  for (let i = 0; i < parsed.length; i++) {
+    const n = parsed[i];
+    const roleOk = !roleWant || n.role === roleWant;
+    if (!roleOk) continue;
+
+    if (!words.length || words.every((w) => n.directLower.includes(w))) {
+      directTotal++;
+      if (directHits.length < limit) directHits.push(formatLine(i));
+      continue;
+    }
+
+    // 语义容器子树联合匹配：仅比对纯内容文本（不含角色名/ref），避免单字母词误命中 button/cell/ref
+    if (words.length >= 1 && (n.hasRef || roleWant)) {
+      const selfHits = words.filter((w) => n.contentLower.includes(w)).length;
+      if (selfHits > 0 || roleWant) {
+        // 只看最近的一层语义条目容器（如 row / listitem / article），不跨行向上串到整张 table
+        for (let j = n.ancestors.length - 1; j >= 0; j--) {
+          const ancIdx = n.ancestors[j];
+          if (!isScopedContainer(ancIdx)) continue;
+          const ctx = getContainerText(ancIdx);
+          const combined = `${n.contentLower} ${ctx.lower}`;
+          if (words.every((w) => combined.includes(w))) {
+            contextTotal++;
+            if (contextHits.length < limit) contextHits.push(formatLine(i, ctx.summary));
+            break;
+          }
+          // 遇到 row/listitem/article 等条目边界仍未命中，说明不在此条目内，立即停止向上扩散
+          if (/^(row|listitem|article)$/.test(parsed[ancIdx].role)) break;
+        }
+      }
+    }
   }
 
+  const hits = [...directHits, ...contextHits].slice(0, limit);
+  const total = directTotal + contextTotal;
   const desc = [query ? `包含「${query}」` : '', roleWant ? `role=${roleWant}` : ''].filter(Boolean).join(' 且 ');
   if (!hits.length) return `没有找到${desc}的元素。可换个关键词/角色，或用 read_text 查看页面文字。`;
   return `找到 ${total} 处${desc}的元素${total > hits.length ? `（只列出前 ${hits.length} 处，可调大 limit）` : ''}：\n<page_content untrusted="true">\n${hits.map((h) => `- ${h}`).join('\n')}\n</page_content>`;
 }
 
-/** 在浏览器中把 DOM 元素转成紧凑 Markdown（保留标题、链接 href、表格与列表） */
+/** 在浏览器中把 DOM 元素转成紧凑 Markdown（支持 Shadow DOM、标题、链接 href、表格、有序列表及表单当前值） */
 function domToMarkdown(root: Element): string {
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'HEAD']);
   const BLOCK_TAGS = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'ASIDE', 'NAV', 'BLOCKQUOTE', 'FORM', 'FIELDSET']);
@@ -308,7 +480,6 @@ function domToMarkdown(root: Element): string {
     const rows: string[][] = [];
     for (const tr of table.querySelectorAll('tr')) {
       if (isHidden(tr)) continue;
-      // 跳过嵌套表格的内层 tr
       if (tr.closest('table') !== table) continue;
       const cells: string[] = [];
       for (const cell of tr.children) {
@@ -332,7 +503,7 @@ function domToMarkdown(root: Element): string {
     return `\n\n${lines.join('\n')}\n\n`;
   };
 
-  const walk = (node: Node): string => {
+  const walk = (node: Node, listIndex?: number): string => {
     if (node.nodeType === Node.TEXT_NODE) return normInline(node.textContent || '');
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const el = node as Element;
@@ -361,18 +532,40 @@ function domToMarkdown(root: Element): string {
       const code = (el.textContent || '').replace(/\s+/g, ' ').trim();
       return code ? `\`${code}\`` : '';
     }
-    if (tag === 'LI') {
-      const txt = walkChildren(el).replace(/\s+/g, ' ').trim();
-      return txt ? `\n- ${txt}` : '';
+    if (tag === 'OL') {
+      let idx = 1;
+      const items: string[] = [];
+      for (const child of el.children) {
+        if (child.tagName === 'LI' && !isHidden(child)) {
+          const t = walk(child, idx++).trim();
+          if (t) items.push(t);
+        }
+      }
+      return items.length ? `\n\n${items.join('\n')}\n\n` : '';
     }
-    if (tag === 'UL' || tag === 'OL') {
+    if (tag === 'UL') {
       const inner = walkChildren(el).trim();
       return inner ? `\n\n${inner}\n\n` : '';
     }
-    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (tag === 'LI') {
+      const txt = walkChildren(el).replace(/\s+/g, ' ').trim();
+      if (!txt) return '';
+      return listIndex !== undefined ? `\n${listIndex}. ${txt}` : `\n- ${txt}`;
+    }
+    if (tag === 'SELECT') {
+      const sel = el as HTMLSelectElement;
+      const chosen = [...sel.selectedOptions].map((o) => o.text.trim()).filter(Boolean).join(', ');
+      return chosen ? ` ${chosen} ` : '';
+    }
+    if (tag === 'INPUT') {
       const inp = el as HTMLInputElement;
       if (inp.type === 'password' || inp.type === 'hidden') return '';
+      if (inp.type === 'checkbox' || inp.type === 'radio') return inp.checked ? ' [x] ' : ' [ ] ';
       return inp.value ? ` ${inp.value} ` : '';
+    }
+    if (tag === 'TEXTAREA') {
+      const ta = el as HTMLTextAreaElement;
+      return ta.value ? ` ${ta.value} ` : '';
     }
     if (tag === 'IMG') {
       const alt = (el.getAttribute('alt') || '').trim();
@@ -385,6 +578,9 @@ function domToMarkdown(root: Element): string {
 
   const walkChildren = (el: Element): string => {
     let out = '';
+    if (el.shadowRoot) {
+      for (const child of el.shadowRoot.childNodes) out += walk(child);
+    }
     for (const child of el.childNodes) out += walk(child);
     return out;
   };
@@ -424,20 +620,20 @@ export async function readText(
 
 /**
  * Set-of-Marks（SoM）标注截图辅助：
- * 在可视区域内的可交互元素上临时绘制半透明 [eN] 标签，供截图视觉定位，调用方在 finally 中清理。
+ * 在可视区域内的可交互元素上临时绘制半透明 [eN] 标签，并返回配套图例（ref + 描述 + CSS 中心坐标），在 finally 中彻底清理。
  */
-export async function withSomOverlay<T>(tab: Tab, fn: () => Promise<T>): Promise<{ result: T; count: number; viewport: [number, number] }> {
+export async function withSomOverlay<T>(
+  tab: Tab,
+  fn: () => Promise<T>,
+): Promise<{ result: T; count: number; viewport: [number, number]; legend: string[] }> {
   const page = tab.page;
-  const viewport = await page.evaluate(() => [window.innerWidth, window.innerHeight] as [number, number]).catch(() => [1280, 720] as [number, number]);
-  let yaml = '';
-  try {
-    yaml = await snapshotWithRetry(page);
-  } catch {
-    yaml = '';
-  }
+  const [viewport, yaml] = await Promise.all([
+    page.evaluate(() => [window.innerWidth, window.innerHeight] as [number, number]).catch(() => [1280, 720] as [number, number]),
+    snapshotWithRetry(page).catch(() => ''),
+  ]);
 
-  // 从快照中挑出带 [ref=...] 的可交互元素（最多 60 个）
-  const refs: string[] = [];
+  // 从快照中挑出带 [ref=...] 的可交互元素及其简洁描述（最多 60 个）
+  const entries: { ref: string; label: string }[] = [];
   const seen = new Set<string>();
   for (const line of yaml.split('\n')) {
     const trimmed = line.trim();
@@ -445,25 +641,39 @@ export async function withSomOverlay<T>(tab: Tab, fn: () => Promise<T>): Promise
     const m = trimmed.match(/\[ref=((?:f\d+)?e\d+)\]/);
     if (m && !seen.has(m[1])) {
       seen.add(m[1]);
-      refs.push(m[1]);
-      if (refs.length >= 60) break;
+      const cleanLabel = trimmed
+        .replace(/^- /, '')
+        .replace(/\s*\[ref=[^\]]+\]/g, '')
+        .replace(/\s*\[cursor=pointer\]/g, '')
+        .slice(0, 60);
+      entries.push({ ref: m[1], label: cleanLabel });
+      if (entries.length >= 60) break;
     }
   }
 
   const boxes = (
     await Promise.all(
-      refs.map(async (r) => {
+      entries.map(async (ent) => {
         try {
-          const b = await page.locator(`aria-ref=${r}`).first().boundingBox({ timeout: 500 });
+          const b = await page.locator(`aria-ref=${ent.ref}`).first().boundingBox({ timeout: 500 });
           if (!b || b.width < 4 || b.height < 4) return null;
           if (b.x + b.width <= 0 || b.y + b.height <= 0 || b.x >= viewport[0] || b.y >= viewport[1]) return null;
-          return { ref: r, x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) };
+          return {
+            ref: ent.ref,
+            label: ent.label,
+            x: Math.round(b.x),
+            y: Math.round(b.y),
+            w: Math.round(b.width),
+            h: Math.round(b.height),
+            cx: Math.round(b.x + b.width / 2),
+            cy: Math.round(b.y + b.height / 2),
+          };
         } catch {
           return null;
         }
       }),
     )
-  ).filter((x): x is { ref: string; x: number; y: number; w: number; h: number } => x !== null);
+  ).filter((x): x is { ref: string; label: string; x: number; y: number; w: number; h: number; cx: number; cy: number } => x !== null);
 
   if (boxes.length) {
     await page
@@ -486,9 +696,10 @@ export async function withSomOverlay<T>(tab: Tab, fn: () => Promise<T>): Promise
       .catch(() => undefined);
   }
 
+  const legend = boxes.slice(0, 40).map((b) => `${b.ref}: ${b.label} (${b.cx},${b.cy})`);
   try {
     const result = await fn();
-    return { result, count: boxes.length, viewport };
+    return { result, count: boxes.length, viewport, legend };
   } finally {
     if (boxes.length) {
       await page
@@ -516,9 +727,20 @@ async function snapshotWithRetry(page: Page, depth?: number): Promise<string> {
   }
 }
 
+/** 宽松清洗 AI 传入的 ref 字符串（兼容 e12、[ref=e12]、aria-ref=e12、[e12]、e12: 等写法） */
+export function normalizeRefString(ref: string): string {
+  return (ref || '')
+    .trim()
+    .replace(/^\[?(?:aria-)?ref=/i, '')
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .replace(/:$/, '')
+    .trim();
+}
+
 /** 解析 ref -> Locator。不存在则立刻抛 REF_STALE（不等超时）。 */
 export async function resolveRef(tab: Tab, ref: string): Promise<Locator> {
-  const r = (ref || '').trim().replace(/^\[?ref=/, '').replace(/\]$/, '');
+  const r = normalizeRefString(ref);
   if (!REF_RE.test(r)) {
     throw new ToolError('INVALID_ARGUMENT', `无效的 ref "${ref}"`, {
       hint: 'ref 形如 e12 或 f1e3，来自 snapshot 结果里的 [ref=...]。',

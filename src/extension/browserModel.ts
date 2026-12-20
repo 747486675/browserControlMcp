@@ -196,6 +196,11 @@ export class BrowserModel {
       }
     }
     const res = await this.sendToExtension('chrome.debugger.sendCommand', [{ tabId }, 'Target.getTargetInfo']);
+    // 附加期间标签页被关闭/移出 AI 分组或 Playwright 已断开时，及时释放调试器，不留下幽灵会话
+    if (!this.knownTabs.has(tabId) || !this.sendToCDPClient) {
+      await this.sendToExtension('chrome.debugger.detach', [{ tabId }]).catch(() => undefined);
+      throw new Error(`tab ${tabId} detached during attach`);
+    }
     const targetInfo = res?.targetInfo;
     const ts: TabSession = { tabId, sessionId: `pw-tab-${this.nextSessionId++}`, targetInfo, childSessions: new Set() };
     this.tabSessions.set(tabId, ts);

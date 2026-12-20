@@ -1,6 +1,6 @@
 {
   "name": "browsercontrol-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "让 AI 通过 MCP 操作真实 Chrome：独立 profile（CDP）或你日常的 Chrome（插件模式），带危险动作确认",
   "keywords": [
     "mcp",

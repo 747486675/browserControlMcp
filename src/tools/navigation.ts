@@ -33,21 +33,25 @@ export function normalizeUrl(input: string): string {
 export const navigate = defineTool({
   name: 'navigate',
   description:
-    '在当前标签页打开网址。默认返回打开后的页面快照（带 ref，用于后续 click/type）。内容很多的页面可设 snapshot=false，再用 find / read_text 按需读取。',
+    '在当前标签页打开网址。默认返回打开后的页面快照（带 ref，用于后续 click/type）。内容很多的页面可设 snapshot=false，再用 find / read_text 按需读取；异步渲染的 SPA 可传 waitFor 等关键文字出现后再返回。',
   schema: {
     url: z.string().describe('要打开的网址，可省略 https://'),
     snapshot: z.boolean().optional().describe('是否附带页面快照，默认 true'),
+    waitFor: z.string().optional().describe('打开页面后额外等待某段可见文字出现（最多 15s）再返回，适合慢渲染 SPA'),
   },
   destructive: false,
   idempotent: true,
-  handler: ({ url, snapshot: withSnapshot }) =>
+  handler: ({ url, snapshot: withSnapshot, waitFor }) =>
     run({ name: 'navigate', idempotent: true, snapshotAfter: withSnapshot !== false }, async ({ tab }) => {
       const target = normalizeUrl(url);
       audit({ action: 'navigate', url: target, decision: 'allowed' });
       const resp = await tab.page.goto(target, { waitUntil: 'domcontentloaded', timeout: config.navTimeout });
       if (config.mode === 'cdp') await tab.page.bringToFront().catch(() => undefined);
+      if (waitFor) {
+        await tab.page.getByText(waitFor).filter({ visible: true }).first().waitFor({ state: 'visible', timeout: 15_000 });
+      }
       const status = resp ? ` (HTTP ${resp.status()})` : '';
-      return { text: `已打开 ${tab.page.url()}${status}` };
+      return { text: `已打开 ${tab.page.url()}${status}${waitFor ? `（已等到「${waitFor}」）` : ''}` };
     }),
 });
 
@@ -106,7 +110,7 @@ export const snapshot = defineTool({
   readOnly: true,
   idempotent: true,
   handler: ({ ref, depth, interactiveOnly, tabId }) =>
-    run({ name: 'snapshot', tabId, idempotent: true, settle: false }, async ({ tab }) => {
+    run({ name: 'snapshot', tabId, idempotent: true, settle: false, needsVisible: false }, async ({ tab }) => {
       return { text: await takeSnapshot(tab, { ref, depth, interactiveOnly }) };
     }),
 });
@@ -124,7 +128,7 @@ export const find = defineTool({
   readOnly: true,
   idempotent: true,
   handler: ({ text, role, limit, tabId }) =>
-    run({ name: 'find', tabId, idempotent: true, settle: false }, async ({ tab }) => {
+    run({ name: 'find', tabId, idempotent: true, settle: false, needsVisible: false }, async ({ tab }) => {
       return { text: await findInSnapshot(tab, text, limit ?? 30, role) };
     }),
 });
@@ -143,7 +147,7 @@ export const readTextTool = defineTool({
   readOnly: true,
   idempotent: true,
   handler: ({ ref, format, offset, maxChars, tabId }) =>
-    run({ name: 'read_text', tabId, idempotent: true, settle: false }, async ({ tab }) => {
+    run({ name: 'read_text', tabId, idempotent: true, settle: false, needsVisible: false }, async ({ tab }) => {
       return { text: await readText(tab, { ref, format, offset, maxChars }) };
     }),
 });
@@ -166,12 +170,12 @@ export const screenshot = defineTool({
         if (ref) {
           const { resolveRef } = await import('../browser/snapshot.js');
           const loc = await resolveRef(tab, ref);
-          return loc.screenshot({ type: 'jpeg', quality: 70 });
+          return loc.screenshot({ type: 'jpeg', quality: 70, scale: 'css' });
         }
-        return tab.page.screenshot({ type: 'jpeg', quality: 70, fullPage: !!fullPage, timeout: 4_000 }).catch(async (e) => {
+        return tab.page.screenshot({ type: 'jpeg', quality: 70, scale: 'css', fullPage: !!fullPage, timeout: 4_000 }).catch(async (e) => {
           // 截图依赖渲染帧：窗口被遮挡/屏幕锁定时可能拿不到。把窗口提到前台后再试一次
           await tab.bringIntoView();
-          return tab.page.screenshot({ type: 'jpeg', quality: 70, fullPage: !!fullPage, timeout: 5_000 }).catch(() => {
+          return tab.page.screenshot({ type: 'jpeg', quality: 70, scale: 'css', fullPage: !!fullPage, timeout: 5_000 }).catch(() => {
             throw new ToolError('TIMEOUT', `截图失败：${(e as Error).message.split('\n')[0]}`, {
               hint: '浏览器窗口可能被最小化、被遮挡或屏幕已锁定，页面暂停了渲染。请让窗口保持可见后重试。snapshot 不受影响，可继续使用。',
             });
@@ -182,17 +186,23 @@ export const screenshot = defineTool({
       let buf: Buffer;
       let viewport: [number, number];
       let somNote = '';
+      let legendBlock = '';
       if (annotate && !ref) {
         const out = await withSomOverlay(tab, takeRaw);
         buf = out.result;
         viewport = out.viewport;
         somNote = `，已标注 ${out.count} 个可交互元素 ref`;
+        if (out.legend.length) {
+          legendBlock = `\n标注图例（ref: 元素 (CSS中心坐标)）：\n<page_content untrusted="true">\n${out.legend.map((l) => `- ${l}`).join('\n')}\n</page_content>`;
+        }
       } else {
-        viewport = await tab.page.evaluate(() => [window.innerWidth, window.innerHeight] as [number, number]).catch(() => [1280, 720] as [number, number]);
-        buf = await takeRaw();
+        [viewport, buf] = await Promise.all([
+          tab.page.evaluate(() => [window.innerWidth, window.innerHeight] as [number, number]).catch(() => [1280, 720] as [number, number]),
+          takeRaw(),
+        ]);
       }
       return {
-        text: `截图 [标签页 ${tab.id}]：${tab.page.url()}（视口 ${viewport[0]}x${viewport[1]}${somNote}）`,
+        text: `截图 [标签页 ${tab.id}]：${tab.page.url()}（视口 1:1 CSS 像素 ${viewport[0]}x${viewport[1]}${somNote}）${legendBlock}`,
         images: [{ data: buf.toString('base64'), mimeType: 'image/jpeg' }],
       };
     }),
@@ -210,7 +220,7 @@ export const pageDiagnostics = defineTool({
   idempotent: true,
   openWorld: false,
   handler: ({ tabId, clear }) =>
-    run({ name: 'page_diagnostics', tabId, idempotent: true, settle: false, allowWithDialog: true }, async ({ tab }) => {
+    run({ name: 'page_diagnostics', tabId, idempotent: true, settle: false, needsVisible: false, allowWithDialog: true }, async ({ tab }) => {
       const net = [...tab.networkFailures];
       const con = [...tab.consoleErrors];
       if (clear) tab.clearDiagnostics();
@@ -269,10 +279,12 @@ export const browserStatus = defineTool({
               `下载目录：${config.downloadDir}`,
             ];
       const active = session.tabs.active;
+      const openTabs = session.tabs.list();
+      const descriptions = await Promise.all(openTabs.map((t) => t.describe()));
       lines.push('标签页：');
-      for (const t of session.tabs.list()) {
-        const d = await t.describe();
-        lines.push(`  ${t === active ? '*' : ' '} ${d.id}  ${d.title || '(无标题)'}  ${d.url}`);
+      for (let i = 0; i < openTabs.length; i++) {
+        const d = descriptions[i];
+        lines.push(`  ${openTabs[i] === active ? '*' : ' '} ${d.id}  ${d.title || '(无标题)'}  ${d.url}`);
       }
       if (session.pendingDialog) lines.push(`待处理对话框：${session.pendingDialog.type}「${session.pendingDialog.message}」`);
       const inProgress = session.downloads.filter((r) => r.state === 'in_progress');
