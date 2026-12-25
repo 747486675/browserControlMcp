@@ -655,15 +655,37 @@ export const waitFor = defineTool({
   readOnly: true,
   idempotent: true,
   handler: ({ text, textGone, urlIncludes, networkIdle, ms, timeout, snapshot }) =>
-    run({ name: 'wait_for', idempotent: true, snapshotAfter: snapshot ?? 'auto' }, async ({ tab }) => {
+    run({ name: 'wait_for', idempotent: true, settle: urlIncludes ? 'fast' : false, snapshotAfter: snapshot ?? 'auto' }, async ({ tab }) => {
       const t = timeout ?? 15_000;
       if (!text && !textGone && !urlIncludes && !networkIdle && !ms) {
         throw new ToolError('INVALID_ARGUMENT', '需要提供 text、textGone、urlIncludes、networkIdle 或 ms 之一');
       }
       if (ms) await tab.page.waitForTimeout(ms);
-      if (urlIncludes) await tab.page.waitForURL((u) => u.toString().includes(urlIncludes), { timeout: t });
-      if (text) await tab.page.getByText(text).filter({ visible: true }).first().waitFor({ state: 'visible', timeout: t });
-      if (textGone) await tab.page.getByText(textGone).filter({ visible: true }).first().waitFor({ state: 'hidden', timeout: t });
+      if (urlIncludes) {
+        await tab.page.waitForURL((u) => u.toString().includes(urlIncludes), { timeout: t }).catch((e) => {
+          throw new ToolError('TIMEOUT', `等待网址包含「${urlIncludes}」超时（${t}ms），当前网址为 ${tab.page.url()}`, { cause: e });
+        });
+      }
+      if (text) {
+        await tab.page
+          .getByText(text)
+          .filter({ visible: true })
+          .first()
+          .waitFor({ state: 'visible', timeout: t })
+          .catch((e) => {
+            throw new ToolError('TIMEOUT', `等待页面出现可见文字「${text}」超时（${t}ms）`, { cause: e });
+          });
+      }
+      if (textGone) {
+        await tab.page
+          .getByText(textGone)
+          .filter({ visible: true })
+          .first()
+          .waitFor({ state: 'hidden', timeout: t })
+          .catch((e) => {
+            throw new ToolError('TIMEOUT', `等待页面文字「${textGone}」消失超时（${t}ms）`, { cause: e });
+          });
+      }
       if (networkIdle) {
         const deadline = Date.now() + t;
         while (Date.now() < deadline) {

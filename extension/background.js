@@ -11,7 +11,9 @@ const state = {
   aiTabs: new Set(), // AI 可控制的标签页
   attached: new Set(), // 已附加调试器的标签页
   lastActivity: 0, // 最近一次收到 MCP 指令的时间（用于判断下载是否由 AI 触发）
+  lastConnectedAt: 0, // 最近一次保持连接的活跃时间戳（2 分钟内短间隔重连，避免 MCP 重启后等 15s）
   downloadWatchUntil: 0, // wait_for_download 显式监听下载的截止时间戳
+  port: DEFAULT_PORT,
   backoff: 1000,
   reconnectTimer: null,
   pingTimer: null,
@@ -58,6 +60,7 @@ async function doConnect() {
   if (state.ws && (state.ws.readyState === WebSocket.CONNECTING || state.ws.readyState === WebSocket.OPEN)) return;
   clearTimeout(state.reconnectTimer);
   const s = await settings();
+  state.port = s.port;
   state.paused = s.paused;
   state.readOnly = s.readOnly;
   // 先用 HTTP 探测端口，避免对未启动的 MCP 反复发起 WebSocket 而在扩展错误页刷屏
@@ -76,17 +79,23 @@ async function doConnect() {
   ws.onerror = () => {};
   ws.onclose = (ev) => {
     if (state.ws !== ws) return;
+    const wasReady = state.ready;
     state.ws = null;
     state.ready = false;
     clearInterval(state.pingTimer);
+    if (wasReady) state.lastConnectedAt = Date.now();
     if (ev.code === 4001) state.lastError = `连接被拒绝：${ev.reason}`;
     else if (!state.lastError) state.lastError = 'MCP 已断开';
     void detachAll();
     updateBadge();
     if (ev.reason === 'handoff') {
-      // 另一个 MCP 实例接管端口：跳过 1s 退避，150ms 内快速重连
+      // 另一个 MCP 实例接管端口：100ms 内快速重连
       state.backoff = 1000;
-      scheduleReconnect(150);
+      scheduleReconnect(100);
+    } else if (ev.reason === 'shutdown' || wasReady) {
+      // MCP 刚退出或活跃会话断开：300ms 后试一次，随后 2 分钟内保持 800ms 短间隔重连
+      state.backoff = 800;
+      scheduleReconnect(300);
     } else {
       scheduleReconnect(ev.code === 4001 ? 30_000 : undefined);
     }
@@ -98,17 +107,22 @@ async function doConnect() {
   });
   if (ws.readyState !== WebSocket.OPEN) return;
   state.backoff = 1000;
+  state.lastConnectedAt = Date.now();
   state.lastError = '';
   clearInterval(state.pingTimer);
-  // WebSocket 上的活动会让 service worker 保持存活（Chrome 116+）
-  state.pingTimer = setInterval(() => send({ method: 'ping' }), 20_000);
+  // 双向 ping/pong 保活，让 MV3 service worker 在长会话期间不被 Chrome 30s 休眠回收
+  state.pingTimer = setInterval(() => {
+    state.lastConnectedAt = Date.now();
+    send({ method: 'ping' });
+  }, 20_000);
   await sendInitial();
 }
 
 function scheduleReconnect(delay) {
   clearTimeout(state.reconnectTimer);
-  const d = delay ?? state.backoff;
-  state.backoff = Math.min(state.backoff * 2, 15_000);
+  const recentlyActive = Date.now() - state.lastConnectedAt < 120_000;
+  const d = delay ?? (recentlyActive ? 800 : state.backoff);
+  state.backoff = recentlyActive ? 800 : Math.min(state.backoff * 2, 15_000);
   state.reconnectTimer = setTimeout(() => void connect(), d);
 }
 
@@ -120,12 +134,52 @@ function emit(method, params) {
   send({ method, params });
 }
 
+/** 绝不允许交给 AI 控制的页面：包括扩展自身设置/确认页（防越权修改安全策略）与本机 /wake 唤醒页 */
+function isForbiddenAiUrl(url) {
+  if (!url) return false;
+  if (/^chrome-extension:\/\//i.test(url)) return true;
+  if (new RegExp(`^http://127\\.0\\.0\\.1:${state.port}/wake(?:[?#]|$)`, 'i').test(url)) return true;
+  return false;
+}
+
+/** chrome.debugger 无法附加的浏览器内部页（如 chrome://newtab/、应用商店）；留待跳转到正常网页后再附加 */
+function isUnattachableUrl(url) {
+  if (!url) return false;
+  return /^(chrome|edge|devtools|view-source|chrome-search):\/\//i.test(url) ||
+    /^https?:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)(\/|$)/i.test(url);
+}
+
+function effectiveTabUrl(tab) {
+  return tab?.url || tab?.pendingUrl || '';
+}
+
+function reportAiTabIfAttachable(tab) {
+  if (!tab || tab.id === undefined) return;
+  const u = effectiveTabUrl(tab);
+  if (isForbiddenAiUrl(u)) return;
+  if (isUnattachableUrl(u)) {
+    state.attachFailed.add(tab.id);
+    return;
+  }
+  if (state.ready && !state.paused) emit('chrome.tabs.onCreated', [tab]);
+}
+
 async function sendInitial() {
   await refreshAiTabs();
   if (!state.paused) {
     for (const id of state.aiTabs) {
       const tab = await chrome.tabs.get(id).catch(() => null);
-      if (tab) emit('chrome.tabs.onCreated', [tab]);
+      if (!tab) continue;
+      const u = effectiveTabUrl(tab);
+      if (isForbiddenAiUrl(u)) {
+        state.aiTabs.delete(id);
+        continue;
+      }
+      if (isUnattachableUrl(u)) {
+        state.attachFailed.add(id);
+        continue;
+      }
+      emit('chrome.tabs.onCreated', [tab]);
     }
   }
   emit('extension.initialized', { paused: state.paused, readOnly: state.readOnly, version: chrome.runtime.getManifest().version });
@@ -144,9 +198,15 @@ async function refreshAiTabs() {
   const ids = await aiGroupIds();
   const tabs = await chrome.tabs.query({});
   const next = new Set();
-  for (const t of tabs) if (ids.has(t.groupId)) next.add(t.id);
+  for (const t of tabs) {
+    if (ids.has(t.groupId) && !isForbiddenAiUrl(effectiveTabUrl(t))) next.add(t.id);
+  }
   // 保留不在分组里但由 AI 打开的弹窗窗口里的标签页
-  for (const id of state.aiTabs) if (!next.has(id) && tabs.some((t) => t.id === id && t.groupId === -1)) next.add(id);
+  for (const id of state.aiTabs) {
+    if (!next.has(id) && tabs.some((t) => t.id === id && t.groupId === -1 && !isForbiddenAiUrl(effectiveTabUrl(t)))) {
+      next.add(id);
+    }
+  }
   state.aiTabs = next;
 }
 
@@ -322,17 +382,35 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {
+  // 绝不把扩展自身页面（options/confirm/popup）或 /wake 唤醒页交给 AI
+  const u = effectiveTabUrl(tab);
+  if (isForbiddenAiUrl(u)) return;
   // AI 标签页打开的新标签页/弹窗，自动交给 AI
   if (tab.openerTabId !== undefined && state.aiTabs.has(tab.openerTabId) && !state.aiTabs.has(tab.id)) {
     state.aiTabs.add(tab.id);
     await addToAiGroup(tab.id, tab.windowId);
-    if (state.ready && !state.paused) emit('chrome.tabs.onCreated', [await chrome.tabs.get(tab.id).catch(() => tab)]);
+    const fresh = await chrome.tabs.get(tab.id).catch(() => tab);
+    if (isForbiddenAiUrl(effectiveTabUrl(fresh))) {
+      state.aiTabs.delete(tab.id);
+      return;
+    }
+    reportAiTabIfAttachable(fresh);
     updateBadge();
   }
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
-  // AI 标签页（常见于 about:blank 弹窗）附加调试器失败时，跳转到正常网址后再报告一次，让 MCP 重试附加
+  const u = change.url || effectiveTabUrl(tab);
+  // 若标签页跳到了扩展页或 /wake 页，立刻收回控制，防止 AI 接触扩展设置/确认页
+  if (isForbiddenAiUrl(u) && state.aiTabs.has(tabId)) {
+    state.aiTabs.delete(tabId);
+    state.attachFailed.delete(tabId);
+    if (state.attached.delete(tabId)) await chrome.debugger.detach({ tabId }).catch(() => {});
+    emit('chrome.tabs.onRemoved', [tabId]);
+    updateBadge();
+    return;
+  }
+  // AI 标签页（常见于 about:blank 弹窗或 chrome://newtab/）附加调试器失败/跳过后，跳转到正常网址再上报附加
   if (change.url && state.attachFailed.has(tabId) && state.aiTabs.has(tabId) && state.ready && !state.paused && /^https?:/.test(change.url)) {
     state.attachFailed.delete(tabId);
     emit('chrome.tabs.onCreated', [tab]);
@@ -342,12 +420,14 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   const ids = await aiGroupIds();
   const inGroup = ids.has(change.groupId);
   if (inGroup && !state.aiTabs.has(tabId)) {
+    if (isForbiddenAiUrl(u)) return;
     // 用户把标签页拖进 AI 分组：交给 AI
     state.aiTabs.add(tabId);
-    if (state.ready && !state.paused) emit('chrome.tabs.onCreated', [tab]);
+    reportAiTabIfAttachable(tab);
   } else if (!inGroup && state.aiTabs.has(tabId)) {
     // 用户把标签页拖出 AI 分组（或拖进别的分组）：立即收回控制
     state.aiTabs.delete(tabId);
+    state.attachFailed.delete(tabId);
     if (state.attached.delete(tabId)) await chrome.debugger.detach({ tabId }).catch(() => {});
     emit('chrome.tabs.onRemoved', [tabId]);
   }
@@ -370,11 +450,13 @@ chrome.tabGroups.onUpdated.addListener(async (group) => {
   for (const tab of tabs) {
     if (tab.id === undefined || state.grouping.has(tab.id)) continue;
     if (isAi && !state.aiTabs.has(tab.id)) {
+      if (isForbiddenAiUrl(effectiveTabUrl(tab))) continue;
       state.aiTabs.add(tab.id);
-      if (state.ready && !state.paused) emit('chrome.tabs.onCreated', [tab]);
+      reportAiTabIfAttachable(tab);
       changed = true;
     } else if (!isAi && state.aiTabs.has(tab.id)) {
       state.aiTabs.delete(tab.id);
+      state.attachFailed.delete(tab.id);
       if (state.attached.delete(tab.id)) await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
       emit('chrome.tabs.onRemoved', [tab.id]);
       changed = true;
@@ -435,7 +517,7 @@ async function resume() {
   await refreshAiTabs();
   for (const id of state.aiTabs) {
     const tab = await chrome.tabs.get(id).catch(() => null);
-    if (tab) emit('chrome.tabs.onCreated', [tab]);
+    if (tab) reportAiTabIfAttachable(tab);
   }
   updateBadge();
 }

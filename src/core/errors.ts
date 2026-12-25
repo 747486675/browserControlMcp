@@ -69,7 +69,7 @@ function callLogSummary(msg: string): string {
     .map((l) => l.trim())
     .filter((l) => l.startsWith('- '));
   const interesting = lines.filter((l) =>
-    /not visible|not enabled|not stable|intercepts pointer events|outside of the viewport|detached|not editable|retrying/.test(l),
+    /not visible|not enabled|disabled|not stable|intercepts pointer events|outside of the viewport|detached|not editable|retrying/.test(l),
   );
   const pick = (interesting.length ? interesting : lines).slice(-3);
   return pick.join(' | ');
@@ -105,7 +105,7 @@ export function normalizeError(err: unknown): ToolError {
   }
   if (name === 'TimeoutError' || /Timeout \d+ms exceeded/i.test(msg)) {
     const summary = callLogSummary(msg);
-    if (/not visible|not enabled|not stable|intercepts pointer events|not editable|outside of the viewport/i.test(msg)) {
+    if (/not visible|not enabled|disabled|not stable|intercepts pointer events|not editable|outside of the viewport/i.test(msg)) {
       // 可操作性等待本身就是重试循环，再整体重试只会让失败耗时翻倍
       return new ToolError('ELEMENT_NOT_INTERACTABLE', `${firstLine(msg)}${summary ? ` (${summary})` : ''}`, {
         transient: false,
@@ -119,7 +119,7 @@ export function normalizeError(err: unknown): ToolError {
       cause: err,
     });
   }
-  if (/Element is not attached|element is detached|Node is detached/i.test(msg)) {
+  if (/Invalid frame in aria-ref selector|Element is not attached|element is detached|Node is detached/i.test(msg)) {
     return new ToolError('REF_STALE', firstLine(msg), { beforeDispatch: true, cause: err });
   }
   if (/Element is not a <select> element/i.test(msg)) {

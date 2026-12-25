@@ -49,6 +49,10 @@ class ExtensionConnection {
     });
   }
 
+  notify(method: string, params?: unknown) {
+    if (this.open) this.ws.send(JSON.stringify({ method, params }));
+  }
+
   close(reason: string) {
     if (this.open) this.ws.close(1000, reason.slice(0, 120));
   }
@@ -176,6 +180,21 @@ export class RelayServer extends EventEmitter<RelayEvents> {
       }
     }
     throw lastErr;
+  }
+
+  /** 优雅退出时发送 shutdown 关闭帧，通知插件进入短间隔重连窗口 */
+  closeForShutdown() {
+    this.ext?.close('shutdown');
+    this.ext = null;
+    this.ready = false;
+    this.model.clearAll();
+    this.closeCdp('shutdown');
+    const server = this.server;
+    this.server = null;
+    this.wss?.close();
+    this.wss = null;
+    server?.close();
+    server?.closeAllConnections();
   }
 
   /** 交出端口：断开插件和 Playwright，停止监听（另一个实例要接管时调用） */
@@ -362,6 +381,8 @@ export class RelayServer extends EventEmitter<RelayEvents> {
         this.emit('download-changed', params);
         break;
       case 'ping':
+        // 回复 pong，维持双向 WebSocket 活动，防止 Chrome MV3 service worker 30s 休眠断连
+        this.ext?.notify('pong');
         break;
       default:
         log.debug(`未知插件事件 ${method}`);

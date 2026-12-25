@@ -118,6 +118,12 @@ export class BrowserSession {
     });
 
     for (const page of context.pages()) this.attachPage(page, false);
+    // 已有多个标签页时，避免默认停在旧的 about:blank 上，优先切到最近打开的真实网页
+    const active = this.tabs.active;
+    if (active && (!active.page.url() || active.page.url() === 'about:blank')) {
+      const realTabs = this.tabs.list().filter((t) => /^https?:\/\//i.test(t.page.url()));
+      if (realTabs.length) this.tabs.setActive(realTabs[realTabs.length - 1]);
+    }
     context.on('page', (page) => {
       this.attachPage(page, true);
     });

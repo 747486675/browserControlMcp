@@ -73,12 +73,15 @@ async function main() {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  let relayRef: { closeForShutdown: () => void } | null = null;
   if (config.mode === 'extension') {
     log.info(`browser-mcp 已启动（插件模式）：插件端口=${config.extPort}`);
     // 提前开启中转，让插件尽早连上
     const { getRelay } = await import('./extension/relay.js');
+    const relay = getRelay();
+    relayRef = relay;
     // 端口空闲才监听；被另一个实例占用时不抢（真正调用工具时才接管）
-    getRelay()
+    relay
       .start({ takeover: false })
       .catch((e) => log.info(`插件中转暂不启动：${(e as Error).message}`));
   } else {
@@ -86,8 +89,21 @@ async function main() {
   }
 
   // 退出时只断开连接，不关闭 Chrome（保留窗口和登录态）
+  let shuttingDown = false;
   const shutdown = (why: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     log.info(`退出：${why}`);
+    if (relayRef) {
+      try {
+        relayRef.closeForShutdown();
+      } catch {
+        /* ignore */
+      }
+      // 留极短时间让 WebSocket shutdown 关闭帧发出，通知扩展进入短间隔重连
+      setTimeout(() => process.exit(0), 25).unref();
+      return;
+    }
     process.exit(0);
   };
   process.stdin.on('end', () => shutdown('stdin 关闭'));

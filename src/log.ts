@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from './config.js';
 
@@ -82,3 +82,24 @@ export const log = {
 console.log = (...args: unknown[]) => write('info', args.map(String).join(' '));
 console.info = console.log;
 console.debug = (...args: unknown[]) => write('debug', args.map(String).join(' '));
+
+// 启动 5 秒后异步清理 30 天前的旧运行日志与审计日志（不阻塞启动、不阻止短进程退出）
+setTimeout(() => {
+  try {
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    for (const name of readdirSync(config.logDir)) {
+      const m = name.match(/^(?:browser-mcp|audit)-(\d{4}-\d{2}-\d{2})\.(?:log|jsonl)$/);
+      if (!m) continue;
+      const ts = Date.parse(`${m[1]}T00:00:00Z`);
+      if (Number.isFinite(ts) && ts < cutoff) {
+        try {
+          unlinkSync(join(config.logDir, name));
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}, 5_000).unref();
